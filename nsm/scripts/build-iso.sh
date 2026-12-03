@@ -373,6 +373,8 @@ mkfs.vfat -F 16 -n XBITS_EFI "$WORK_DIR/efi.img"
 mmd -i "$WORK_DIR/efi.img" ::/EFI ::/EFI/BOOT
 mcopy -i "$WORK_DIR/efi.img" "$WORK_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 cp "$WORK_DIR/efi.img" "$ISOROOT/boot/efi.img"
+# 同时在 ISO 文件系统根提供 EFI 引导程序（便于校验及从展开的介质目录引导）。
+cp "$WORK_DIR/BOOTX64.EFI" "$ISOROOT/EFI/BOOT/BOOTX64.EFI"
 
 log "生成 ISO"
 xorriso -as mkisofs \
