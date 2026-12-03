@@ -6,9 +6,6 @@
 # 失败即非零退出，由构建脚本中断流程。本地禁止运行。
 set -Eeuo pipefail
 
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-PROJECT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
-
 ROOT_DIR=""
 CONFIG_FILE=""
 TSV_FILE=""
