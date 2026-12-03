@@ -1,0 +1,131 @@
+name: OS Base ISO
+
+# 触发方式：
+#   - push 到 main
+#   - 针对 main 的 pull request（提交即触发）
+#   - 手动 workflow_dispatch
+# 产物：基础 ISO、SHA256、包清单、能力基线报告、ISO 校验报告，作为 artifact 上传。
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: os-base-iso-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  config-check:
+    name: 清单与脚本静态校验
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装静态检查工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: 清单与一致性校验
+        run: bash nsm/scripts/check-config.sh
+
+      - name: ShellCheck
+        run: shellcheck --severity=warning -x nsm/scripts/*.sh
+
+  build-iso:
+    name: 构建基础 ISO
+    needs: config-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 上游 26.04 归档可用性检查
+        run: bash nsm/scripts/check-upstream-release.sh
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap \
+            xorriso \
+            squashfs-tools \
+            dosfstools \
+            mtools \
+            grub-efi-amd64-bin \
+            grub-common \
+            initramfs-tools \
+            zstd \
+            file \
+            wget \
+            ca-certificates \
+            curl
+
+      - name: 安装目标发行版 debootstrap 与密钥环
+        # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
+        # debootstrap 与 ubuntu-keyring，避免臆造脚本或跳过 GPG 校验。
+        run: |
+          set -euo pipefail
+          source nsm/config/iso-profile.conf
+          list_file=$(mktemp)
+          printf 'deb %s %s main\n' "$UBUNTU_MIRROR" "$UBUNTU_CODENAME" > "$list_file"
+          apt_opts=(
+            -o "Dir::Etc::sourcelist=$list_file"
+            -o "Dir::Etc::sourceparts=-"
+            -o "APT::Get::List-Cleanup=0"
+          )
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends debootstrap ubuntu-keyring
+          test -f "/usr/share/debootstrap/scripts/$UBUNTU_CODENAME"
+
+      - name: 构建并校验 ISO
+        run: |
+          df -h /
+          sudo bash nsm/scripts/build-iso.sh \
+            --work-dir "$RUNNER_TEMP/os-base-build" \
+            --out-dir "$GITHUB_WORKSPACE/out"
+          df -h /
+
+      - name: 汇总构建结果
+        if: always()
+        run: |
+          if [ -f out/iso-size.txt ]; then
+            {
+              echo "## OS Base 构建结果"
+              echo '```'
+              cat out/iso-size.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/build-report.txt ]; then
+            {
+              echo "## 构建耗时"
+              echo '```'
+              cat out/build-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 上传构建产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: os-base-iso-${{ github.sha }}
+          path: |
+            out/*.iso
+            out/*.sha256
+            out/*.txt
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14

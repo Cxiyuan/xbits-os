@@ -1,0 +1,92 @@
+# 禁止存在于镜像中的软件包清单（FP-01 裁剪基线，机器可读）
+#
+# 格式：每行一个 Debian 包名，行内 `#` 之后为理由（人读，不参与解析）。
+# 语义：安装完成后对"已安装且命中本清单"的包执行 purge；构建结束前逐个断言不在镜像中，
+#       任一命中即构建失败。清单中列出但未安装的包视为已满足要求。
+# 消费方：scripts/build-iso.sh、scripts/check-config.sh。
+# 责任人：dev-agent。新增条目必须有理由；删除条目需评审。
+#
+# 说明：本清单是"禁止存在"的硬约束，不依赖上游默认安装集合是否变化。
+
+# --- 桌面与图形环境（底座无图形界面） ---
+ubuntu-desktop
+ubuntu-desktop-minimal
+gnome-shell
+gnome-session
+gdm3
+lightdm
+xorg
+xserver-xorg
+wayland
+plymouth
+firefox
+thunderbird
+libreoffice-core
+
+# --- 开发/调试工具链（规格 2.2：业务程序预编译交付） ---
+build-essential
+gcc
+g++
+gcc-14
+make
+cmake
+clang
+llvm
+dpkg-dev
+fakeroot
+libc6-dev
+linux-headers-generic
+libbpf-dev
+bpftool
+gdb
+strace
+ltrace
+
+# --- snap 生态（底座不使用 snap） ---
+snapd
+
+# --- 未授权的网络服务 ---
+telnetd
+rsh-server
+tftpd-hpa
+atftpd
+vsftpd
+apache2
+nginx
+samba
+nfs-kernel-server
+rpcbind
+postfix
+exim4
+dovecot-core
+bind9
+dnsmasq
+isc-dhcp-server
+squid
+haproxy
+
+# --- 桌面/无线/打印/蓝牙等外设服务 ---
+cups
+cups-daemon
+avahi-daemon
+bluez
+modemmanager
+network-manager
+wpasupplicant
+
+# --- 遥测与自动更新（升级策略由 FP-09 单独定义） ---
+apport
+whoopsie
+popularity-contest
+ubuntu-report
+unattended-upgrades
+update-notifier
+update-manager-core
+landscape-client
+cloud-init
+
+# --- 文档与手册（压缩镜像体积） ---
+man-db
+manpages
+manpages-dev
+info

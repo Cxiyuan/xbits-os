@@ -1,0 +1,75 @@
+# 内核能力保留基线（FP-13 / TASK-15，机器可读）
+#
+# 格式：6 列 TSV，字段间为一个制表符，不含行内注释。
+#   1 domain      能力域：bpf-xdp | xdp | veth | netns | capture | backend | security | boot
+#                  （boot 为引导前提附加基线：缺失会导致 live 介质不可引导）
+#   2 symbol      内核配置符号（以 CONFIG_ 开头）
+#   3 expect      期望值：y（内建）| m（模块）| y-or-m（内建或模块均可）
+#   4 module      期望值为 m 时填模块名（不含 .ko 前缀），否则填 -
+#   5 capability  该项支撑的能力（人读）
+#   6 owner       责任人
+#
+# 语义：这些符号/模块是规格第 5 节基础设施能力的落地映射，标记为"禁止裁剪"。
+#       构建期由 scripts/verify-kernel-capabilities.sh 自动比对，缺失或期望值不符即构建失败。
+# 取值依据：Ubuntu 26.04 (resolute) linux 7.0.0-14.14 源码包 debian.master/config/annotations。
+# 允许跨域重复同一符号（不同能力域的共同前提），但 (domain, symbol) 组合不得重复。
+
+# domain	symbol	expect	module	capability	owner
+bpf-xdp	CONFIG_BPF	y	-	eBPF 核心框架	dev-agent
+bpf-xdp	CONFIG_BPF_SYSCALL	y	-	bpf(2) 系统调用：程序加载与 BPF map	dev-agent
+bpf-xdp	CONFIG_BPF_JIT	y	-	eBPF 即时编译	dev-agent
+bpf-xdp	CONFIG_BPF_JIT_ALWAYS_ON	y	-	JIT 常开，不留解释器回退路径	dev-agent
+bpf-xdp	CONFIG_BPF_EVENTS	y	-	BPF perf 事件输出	dev-agent
+bpf-xdp	CONFIG_BPF_LSM	y	-	LSM 类 BPF 程序挂载	dev-agent
+bpf-xdp	CONFIG_CGROUP_BPF	y	-	cgroup 钩子上的 BPF 程序	dev-agent
+bpf-xdp	CONFIG_DEBUG_INFO_BTF	y	-	内核 BTF 类型信息（CO-RE 前提）	dev-agent
+bpf-xdp	CONFIG_DEBUG_INFO_BTF_MODULES	y	-	内核模块 BTF	dev-agent
+bpf-xdp	CONFIG_FTRACE	y	-	ftrace 与事件跟踪框架	dev-agent
+bpf-xdp	CONFIG_TRACEPOINTS	y	-	tracepoint 静态探针	dev-agent
+bpf-xdp	CONFIG_KPROBES	y	-	kprobe 动态探针	dev-agent
+bpf-xdp	CONFIG_KRETPROBES	y	-	kretprobe 返回探针	dev-agent
+bpf-xdp	CONFIG_UPROBES	y	-	uprobe 用户态探针	dev-agent
+bpf-xdp	CONFIG_KPROBE_EVENTS	y	-	perf 侧 kprobe 事件	dev-agent
+bpf-xdp	CONFIG_UPROBE_EVENTS	y	-	perf 侧 uprobe 事件	dev-agent
+bpf-xdp	CONFIG_PERF_EVENTS	y	-	perf_event_open 与 perf 环形缓冲	dev-agent
+xdp	CONFIG_XDP_SOCKETS	y	-	AF_XDP 套接字	dev-agent
+xdp	CONFIG_NET_SCHED	y	-	tc qdisc 框架	dev-agent
+xdp	CONFIG_NET_CLS_ACT	y	-	tc action 框架（redirect/mirror 前提）	dev-agent
+xdp	CONFIG_NET_SCH_INGRESS	m	sch_ingress	入向 qdisc	dev-agent
+xdp	CONFIG_NET_CLS_BPF	m	cls_bpf	tc eBPF 分类器	dev-agent
+veth	CONFIG_VETH	m	veth	veth pair 设备	dev-agent
+veth	CONFIG_BRIDGE	m	bridge	网桥（多命名空间组合场景）	dev-agent
+veth	CONFIG_DUMMY	m	dummy	占位虚拟设备（路径编排与测试）	dev-agent
+netns	CONFIG_NAMESPACES	y	-	命名空间框架	dev-agent
+netns	CONFIG_NET_NS	y	-	网络命名空间隔离	dev-agent
+netns	CONFIG_USER_NS	y	-	用户命名空间（工具链兼容）	dev-agent
+capture	CONFIG_PACKET	y	-	AF_PACKET（TPACKET_V3 运行前提）	dev-agent
+capture	CONFIG_INET	y	-	IPv4 协议栈	dev-agent
+capture	CONFIG_NET_ACT_MIRRED	m	act_mirred	tc 流量镜像（mirred）	dev-agent
+capture	CONFIG_NET_ACT_BPF	m	act_bpf	tc eBPF action	dev-agent
+backend	CONFIG_VETH	m	veth	后端命名空间二层对接	dev-agent
+backend	CONFIG_BRIDGE	m	bridge	后端接入桥	dev-agent
+backend	CONFIG_IP_MULTIPLE_TABLES	y	-	策略路由（多命名空间互访）	dev-agent
+backend	CONFIG_INET	y	-	后端三层可达	dev-agent
+security	CONFIG_SECURITY	y	-	LSM 框架	dev-agent
+security	CONFIG_SECURITY_APPARMOR	y	-	AppArmor，且不得阻断 eBPF/XDP	dev-agent
+security	CONFIG_MODULES	y	-	内核模块加载	dev-agent
+security	CONFIG_MODULE_UNLOAD	y	-	内核模块卸载（升级与排障）	dev-agent
+security	CONFIG_CGROUPS	y	-	cgroup v2，systemd 与资源隔离	dev-agent
+security	CONFIG_BPF_UNPRIV_DEFAULT_OFF	y	-	未授权 BPF 默认关闭，能力经 CAP_BPF 授予	dev-agent
+
+# 引导前提（附加基线）：缺失会导致 live 介质无法引导，与能力基线同等阻断构建。
+boot	CONFIG_BLK_DEV_INITRD	y	-	initramfs 支持（casper live 启动前提）	dev-agent
+boot	CONFIG_RD_ZSTD	y	-	zstd 压缩 initramfs 解压	dev-agent
+boot	CONFIG_SQUASHFS	y	-	squashfs 根文件系统	dev-agent
+boot	CONFIG_BLK_DEV_LOOP	y	-	loop 设备挂载 squashfs	dev-agent
+boot	CONFIG_OVERLAY_FS	m	overlay	casper 可写层（overlayfs）	dev-agent
+boot	CONFIG_ISO9660_FS	m	isofs	读取 ISO/U 盘介质	dev-agent
+boot	CONFIG_VFAT_FS	y	-	UEFI ESP 文件系统	dev-agent
+boot	CONFIG_DEVTMPFS	y	-	devtmpfs 挂载 /dev	dev-agent
+boot	CONFIG_TMPFS	y	-	tmpfs（可写层与 /run）	dev-agent
+boot	CONFIG_EFI_PARTITION	y	-	GPT 分区识别（isohybrid）	dev-agent
+boot	CONFIG_VIRTIO_BLK	y	-	V1 虚拟磁盘	dev-agent
+boot	CONFIG_VIRTIO_NET	y	-	V1 虚拟网卡	dev-agent
+boot	CONFIG_SERIAL_8250	y	-	串口控制器（ttyS0）	dev-agent
+boot	CONFIG_SERIAL_8250_CONSOLE	y	-	串口控制台输出	dev-agent

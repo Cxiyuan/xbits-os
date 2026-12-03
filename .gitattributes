@@ -1,0 +1,7 @@
+# 统一换行：脚本与配置在 CI（Linux）执行，禁止 CRLF 混入。
+* text=auto eol=lf
+
+# 二进制/产物
+*.iso binary
+*.squashfs binary
+*.deb binary

@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# 构建 Xbits OS Base 基础 ISO（Ubuntu 26.04 resolute / amd64 / UEFI only / casper live）。
+#
+# 流程：debootstrap -> 安装保留清单 -> 移除禁止清单 -> 屏蔽服务 -> 生成 initramfs
+#       -> 校验内核能力 -> squashfs -> GRUB EFI + xorriso -> 校验 ISO。
+#
+# 仅允许在 CI（GitHub Actions）中由 root 执行；本地禁止运行构建命令。
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PROJECT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+CONFIG_DIR="$PROJECT_DIR/config"
+PROFILE_FILE="$CONFIG_DIR/iso-profile.conf"
+
+log() {
+  printf '[build-iso] %s\n' "$*" >&2
+}
+
+die() {
+  printf '[build-iso] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+profile_get() {
+  local file=$1 key=$2 value
+  value=$(sed -n "s/^${key}=//p" "$file" | head -n 1)
+  [[ -n $value ]] || die "配置项缺失: $key ($file)"
+  value=${value#\"}
+  value=${value%\"}
+  printf '%s\n' "$value"
+}
+
+list_tokens() {
+  awk '{ sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) print $1 }' "$1"
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "缺少命令: $1"
+}
+
+usage() {
+  cat >&2 <<'EOF'
+用法: build-iso.sh --work-dir DIR --out-dir DIR
+  --work-dir  构建中间目录（rootfs、squashfs、grub 产物），CI 中应位于 runner.temp
+  --out-dir   产物目录（ISO、SHA256、清单、报告）
+EOF
+}
+
+WORK_DIR=""
+OUT_DIR=""
+while (( $# > 0 )); do
+  case $1 in
+    --work-dir)
+      WORK_DIR=${2:-}
+      shift 2
+      ;;
+    --out-dir)
+      OUT_DIR=${2:-}
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "未知参数: $1"
+      ;;
+  esac
+done
+if [[ -z $WORK_DIR || -z $OUT_DIR ]]; then
+  usage
+  die "--work-dir 与 --out-dir 必填"
+fi
+
+if (( EUID != 0 )); then
+  die "需要 root 权限执行（mount/chroot），请在 CI 中通过 sudo 运行"
+fi
+
+for cmd in debootstrap mksquashfs xorriso mkfs.vfat mcopy grub-mkstandalone \
+  sha256sum lsinitramfs mountpoint stat find awk sed sort du dd; do
+  require_cmd "$cmd"
+done
+
+UBUNTU_RELEASE=$(profile_get "$PROFILE_FILE" UBUNTU_RELEASE)
+UBUNTU_CODENAME=$(profile_get "$PROFILE_FILE" UBUNTU_CODENAME)
+UBUNTU_ARCH=$(profile_get "$PROFILE_FILE" UBUNTU_ARCH)
+UBUNTU_MIRROR=$(profile_get "$PROFILE_FILE" UBUNTU_MIRROR)
+UBUNTU_SECURITY_MIRROR=$(profile_get "$PROFILE_FILE" UBUNTU_SECURITY_MIRROR)
+UBUNTU_COMPONENTS=$(profile_get "$PROFILE_FILE" UBUNTU_COMPONENTS)
+DEBOOTSTRAP_VARIANT=$(profile_get "$PROFILE_FILE" DEBOOTSTRAP_VARIANT)
+ISO_LABEL=$(profile_get "$PROFILE_FILE" ISO_LABEL)
+ISO_PRODUCT=$(profile_get "$PROFILE_FILE" ISO_PRODUCT)
+ISO_HOSTNAME=$(profile_get "$PROFILE_FILE" ISO_HOSTNAME)
+ISO_FILE_BASENAME=$(profile_get "$PROFILE_FILE" ISO_FILE_BASENAME)
+ISO_MAX_BYTES=$(profile_get "$PROFILE_FILE" ISO_MAX_BYTES)
+ISO_KERNEL_CMDLINE=$(profile_get "$PROFILE_FILE" ISO_KERNEL_CMDLINE)
+SQUASHFS_COMP=$(profile_get "$PROFILE_FILE" SQUASHFS_COMP)
+SQUASHFS_LEVEL=$(profile_get "$PROFILE_FILE" SQUASHFS_LEVEL)
+
+[[ -f /usr/share/debootstrap/scripts/$UBUNTU_CODENAME ]] || die \
+  "本机 debootstrap 缺少 $UBUNTU_CODENAME 脚本；需先安装目标发行版提供的 debootstrap（见 CI 工作流）"
+[[ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ]] || die \
+  "缺少 ubuntu-archive-keyring.gpg；需安装目标发行版的 ubuntu-keyring"
+
+ROOTFS="$WORK_DIR/rootfs"
+ISOROOT="$WORK_DIR/iso-root"
+ISO_PATH="$OUT_DIR/$ISO_FILE_BASENAME.iso"
+COMPONENTS_CSV=${UBUNTU_COMPONENTS// /,}
+
+BUILD_START=$(date -u +%s)
+rm -rf "$ROOTFS" "$ISOROOT"
+mkdir -p "$WORK_DIR" "$OUT_DIR" "$ROOTFS" "$ISOROOT"
+rm -f "$ISO_PATH"
+
+MOUNTS=()
+cleanup() {
+  local idx
+  for (( idx=${#MOUNTS[@]}-1; idx>=0; idx-- )); do
+    umount "${MOUNTS[idx]}" || log "警告：卸载失败 ${MOUNTS[idx]}"
+  done
+  MOUNTS=()
+}
+trap cleanup EXIT
+
+add_mount() {
+  MOUNTS+=("$1")
+}
+
+mount_bind() {
+  local src=$1 dst=$2
+  mkdir -p "$dst"
+  mount --bind "$src" "$dst"
+  add_mount "$dst"
+}
+
+log "debootstrap: Ubuntu $UBUNTU_RELEASE ($UBUNTU_CODENAME/$UBUNTU_ARCH, $DEBOOTSTRAP_VARIANT)"
+debootstrap \
+  --arch="$UBUNTU_ARCH" \
+  --variant="$DEBOOTSTRAP_VARIANT" \
+  --components="$COMPONENTS_CSV" \
+  --keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg \
+  "$UBUNTU_CODENAME" "$ROOTFS" "$UBUNTU_MIRROR"
+
+mount_bind /dev "$ROOTFS/dev"
+mkdir -p "$ROOTFS/dev/pts"
+mount --bind /dev/pts "$ROOTFS/dev/pts"
+add_mount "$ROOTFS/dev/pts"
+mount -t proc proc "$ROOTFS/proc"
+add_mount "$ROOTFS/proc"
+mount -t sysfs sysfs "$ROOTFS/sys"
+add_mount "$ROOTFS/sys"
+
+rm -f "$ROOTFS/etc/resolv.conf"
+cp -L /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+
+cat > "$ROOTFS/etc/apt/sources.list" <<EOF
+deb $UBUNTU_MIRROR $UBUNTU_CODENAME $UBUNTU_COMPONENTS
+deb $UBUNTU_MIRROR $UBUNTU_CODENAME-updates $UBUNTU_COMPONENTS
+deb $UBUNTU_SECURITY_MIRROR $UBUNTU_CODENAME-security $UBUNTU_COMPONENTS
+EOF
+rm -f "$ROOTFS"/etc/apt/sources.list.d/*.list "$ROOTFS"/etc/apt/sources.list.d/*.sources
+
+# chroot 内不允许服务自启动（没有运行中的 systemd）。
+cat > "$ROOTFS/usr/sbin/policy-rc.d" <<'EOF'
+#!/bin/sh
+# chroot 构建期间阻止 deb 维护脚本启动服务；构建结束前删除本文件。
+exit 101
+EOF
+chmod 0755 "$ROOTFS/usr/sbin/policy-rc.d"
+
+mapfile -t BASE_PKGS < <(list_tokens "$CONFIG_DIR/base-packages.txt")
+(( ${#BASE_PKGS[@]} > 0 )) || die "base-packages.txt 为空"
+
+INSTALL_SCRIPT="$WORK_DIR/chroot-install-packages.sh"
+{
+  printf '%s\n' '#!/bin/bash' 'set -Eeuo pipefail' 'export DEBIAN_FRONTEND=noninteractive'
+  printf 'apt-get update\n'
+  printf 'apt-get install -y --no-install-recommends'
+  printf ' %q' "${BASE_PKGS[@]}"
+  printf '\napt-get check\n'
+} > "$INSTALL_SCRIPT"
+install -m 0755 "$INSTALL_SCRIPT" "$ROOTFS/tmp/chroot-install-packages.sh"
+log "安装保留清单: ${#BASE_PKGS[@]} 个包"
+chroot "$ROOTFS" /bin/bash /tmp/chroot-install-packages.sh
+rm -f "$ROOTFS/tmp/chroot-install-packages.sh"
+
+mapfile -t REMOVE_PKGS < <(list_tokens "$CONFIG_DIR/package-remove.txt")
+[[ ${#REMOVE_PKGS[@]} -gt 0 ]] || die "package-remove.txt 为空"
+
+mapfile -t INSTALLED_PKGS < <(chroot "$ROOTFS" dpkg-query -W -f='${Package}\n')
+if (( ${#INSTALLED_PKGS[@]} < 100 )); then
+  die "dpkg 包清单异常（${#INSTALLED_PKGS[@]} 项），chroot 环境可能未正确安装"
+fi
+declare -A INSTALLED_MAP=()
+for pkg in "${INSTALLED_PKGS[@]}"; do
+  INSTALLED_MAP[$pkg]=1
+done
+
+PURGE_PKGS=()
+for pkg in "${REMOVE_PKGS[@]}"; do
+  if [[ -n ${INSTALLED_MAP[$pkg]:-} ]]; then
+    PURGE_PKGS+=("$pkg")
+  fi
+done
+
+if (( ${#PURGE_PKGS[@]} > 0 )); then
+  PURGE_SCRIPT="$WORK_DIR/chroot-purge-packages.sh"
+  {
+    printf '%s\n' '#!/bin/bash' 'set -Eeuo pipefail' 'export DEBIAN_FRONTEND=noninteractive'
+    printf 'apt-get purge -y'
+    printf ' %q' "${PURGE_PKGS[@]}"
+    printf '\napt-get check\n'
+  } > "$PURGE_SCRIPT"
+  install -m 0755 "$PURGE_SCRIPT" "$ROOTFS/tmp/chroot-purge-packages.sh"
+  log "移除禁止清单中已安装的包: ${#PURGE_PKGS[@]} 个"
+  chroot "$ROOTFS" /bin/bash /tmp/chroot-purge-packages.sh
+  rm -f "$ROOTFS/tmp/chroot-purge-packages.sh"
+else
+  log "禁止清单中的包均未安装，无需移除"
+fi
+
+mapfile -t FINAL_PKGS < <(chroot "$ROOTFS" dpkg-query -W -f='${Package}\n')
+if (( ${#FINAL_PKGS[@]} < 100 )); then
+  die "移除后 dpkg 包清单异常（${#FINAL_PKGS[@]} 项）"
+fi
+declare -A FINAL_MAP=()
+for pkg in "${FINAL_PKGS[@]}"; do
+  FINAL_MAP[$pkg]=1
+done
+VIOLATIONS=()
+REMOVE_REPORT="$OUT_DIR/package-remove-report.txt"
+: > "$REMOVE_REPORT"
+printf '%-40s %s\n' "package" "state" >> "$REMOVE_REPORT"
+for pkg in "${REMOVE_PKGS[@]}"; do
+  if [[ -n ${FINAL_MAP[$pkg]:-} ]]; then
+    printf '%-40s %s\n' "$pkg" "PRESENT" >> "$REMOVE_REPORT"
+    VIOLATIONS+=("$pkg")
+  elif [[ -n ${INSTALLED_MAP[$pkg]:-} ]]; then
+    printf '%-40s %s\n' "$pkg" "purged" >> "$REMOVE_REPORT"
+  else
+    printf '%-40s %s\n' "$pkg" "absent" >> "$REMOVE_REPORT"
+  fi
+done
+if (( ${#VIOLATIONS[@]} > 0 )); then
+  die "禁止存在的软件包仍在镜像中: ${VIOLATIONS[*]}"
+fi
+log "禁止清单校验通过: ${#REMOVE_PKGS[@]} 项均不存在"
+
+printf '%s\n' "$ISO_HOSTNAME" > "$ROOTFS/etc/hostname"
+cat > "$ROOTFS/etc/hosts" <<EOF
+127.0.0.1	localhost
+127.0.1.1	$ISO_HOSTNAME
+::1		localhost ip6-localhost ip6-loopback
+EOF
+
+cat > "$ROOTFS/etc/casper.conf" <<EOF
+export USERNAME="ubuntu"
+export USERFULLNAME="Live session user"
+export HOST="$ISO_HOSTNAME"
+export BUILD_SYSTEM="Ubuntu"
+EOF
+
+mkdir -p "$ROOTFS/etc/initramfs-tools"
+cat > "$ROOTFS/etc/initramfs-tools/initramfs.conf" <<'EOF'
+# 由 build-iso.sh 生成：live 启动需要覆盖常见存储/网络设备。
+MODULES=most
+BUSYBOX=auto
+COMPRESS=zstd
+EOF
+cat > "$ROOTFS/etc/initramfs-tools/modules" <<'EOF'
+loop
+squashfs
+overlay
+isofs
+EOF
+
+bash "$SCRIPT_DIR/apply-service-policy.sh" --root "$ROOTFS" --list "$CONFIG_DIR/service-disable.txt" \
+  > "$OUT_DIR/service-policy-report.txt"
+
+rm -f "$ROOTFS/usr/sbin/policy-rc.d"
+: > "$ROOTFS/etc/machine-id"
+
+log "生成 initramfs"
+chroot "$ROOTFS" /usr/sbin/update-initramfs -u -k all
+
+KERNEL_CONFIG=$(find "$ROOTFS/boot" -maxdepth 1 -type f -name 'config-*' | sort -V | tail -n 1)
+[[ -n $KERNEL_CONFIG ]] || die "rootfs 内缺少内核配置 /boot/config-*"
+KERNEL_VERSION=${KERNEL_CONFIG##*/config-}
+KERNEL_IMAGE="$ROOTFS/boot/vmlinuz-$KERNEL_VERSION"
+INITRD_IMAGE="$ROOTFS/boot/initrd.img-$KERNEL_VERSION"
+[[ -f $KERNEL_IMAGE ]] || die "缺少内核镜像: $KERNEL_IMAGE"
+[[ -f $INITRD_IMAGE ]] || die "缺少 initramfs: $INITRD_IMAGE"
+log "内核版本: $KERNEL_VERSION"
+
+lsinitramfs "$INITRD_IMAGE" > "$WORK_DIR/initramfs.list"
+if ! grep -q 'scripts/casper' "$WORK_DIR/initramfs.list"; then
+  die "initramfs 未包含 casper 脚本，live 启动会失败"
+fi
+# squashfs/overlay 是否可用由内核能力基线（boot 域，CONFIG_SQUASHFS=y）保证。
+
+bash "$SCRIPT_DIR/verify-kernel-capabilities.sh" \
+  --root "$ROOTFS" --tsv "$CONFIG_DIR/kernel-capabilities.tsv" \
+  | tee "$OUT_DIR/kernel-capabilities-report.txt"
+
+chroot "$ROOTFS" dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' \
+  | sort > "$OUT_DIR/package-manifest.txt"
+chroot "$ROOTFS" apt-mark showmanual | sort > "$OUT_DIR/package-manifest-manual.txt"
+
+log "清理构建期临时状态"
+chroot "$ROOTFS" apt-get clean
+rm -rf "$ROOTFS/var/lib/apt/lists" "$ROOTFS/var/cache/apt/archives"
+mkdir -p "$ROOTFS/var/lib/apt/lists/partial" "$ROOTFS/var/cache/apt/archives/partial"
+printf '%s\n' '# 网络配置在 TASK-13 安全基线中落地（netplan/DHCP）；基线镜像不写入构建机的 DNS。' \
+  > "$ROOTFS/etc/resolv.conf"
+
+cleanup
+
+mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk" "$ISOROOT/EFI/BOOT"
+cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
+cp -a "$INITRD_IMAGE" "$ISOROOT/casper/initrd"
+ROOTFS_BYTES=$(du -sx --block-size=1 "$ROOTFS" | cut -f1)
+printf '%s\n' "$ROOTFS_BYTES" > "$ISOROOT/casper/filesystem.size"
+printf '%s (%s) %s\n' "$ISO_PRODUCT" "$(date -u +%Y-%m-%d)" "$UBUNTU_ARCH" > "$ISOROOT/.disk/info"
+
+log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
+mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
+  -noappend \
+  -comp "$SQUASHFS_COMP" \
+  -Xcompression-level "$SQUASHFS_LEVEL" \
+  -wildcards \
+  -e 'proc/*' 'sys/*' 'dev/*' 'tmp/*' 'run/*' \
+  -no-progress
+
+GRUB_CFG="$WORK_DIR/grub.cfg"
+cat > "$GRUB_CFG" <<EOF
+set default=0
+set timeout=3
+
+insmod part_gpt
+insmod part_msdos
+insmod iso9660
+insmod fat
+insmod search_fs_file
+insmod search_label
+insmod linux
+insmod normal
+
+# 优先按 ISO 内容定位根设备；dd 写入 U 盘（isohybrid）时再按卷标定位。
+search --no-floppy --set=root --file /.disk/info
+search --no-floppy --set=root --label $ISO_LABEL
+
+menuentry "$ISO_PRODUCT" {
+    linux /casper/vmlinuz $ISO_KERNEL_CMDLINE ---
+    initrd /casper/initrd
+}
+EOF
+
+log "生成 UEFI 引导镜像"
+grub-mkstandalone \
+  --format=x86_64-efi \
+  --output="$WORK_DIR/BOOTX64.EFI" \
+  --modules="part_gpt part_msdos iso9660 fat search search_fs_file search_fs_uuid search_label normal linux echo test all_video gfxterm" \
+  --locales="" \
+  --themes="" \
+  "boot/grub/grub.cfg=$GRUB_CFG"
+EFI_BYTES=$(stat -c %s "$WORK_DIR/BOOTX64.EFI")
+if (( EFI_BYTES < 102400 )); then
+  die "GRUB EFI 镜像异常偏小: $EFI_BYTES 字节"
+fi
+
+dd if=/dev/zero of="$WORK_DIR/efi.img" bs=1M count=16 status=none
+mkfs.vfat -F 16 -n XBITS_EFI "$WORK_DIR/efi.img"
+mmd -i "$WORK_DIR/efi.img" ::/EFI ::/EFI/BOOT
+mcopy -i "$WORK_DIR/efi.img" "$WORK_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+cp "$WORK_DIR/efi.img" "$ISOROOT/boot/efi.img"
+
+log "生成 ISO"
+xorriso -as mkisofs \
+  -iso-level 3 \
+  -r -J -joliet-long \
+  -V "$ISO_LABEL" \
+  -e boot/efi.img -no-emphasis \
+  -isohybrid-gpt-basdat \
+  -o "$ISO_PATH" "$ISOROOT"
+
+bash "$SCRIPT_DIR/verify-iso.sh" \
+  --iso "$ISO_PATH" \
+  --kernel-version "$KERNEL_VERSION" \
+  --tsv "$CONFIG_DIR/kernel-capabilities.tsv" \
+  | tee "$OUT_DIR/iso-verification.txt"
+
+ISO_BYTES=$(stat -c %s "$ISO_PATH")
+ISO_MIB=$(( ISO_BYTES / 1048576 ))
+ISO_SHA256=$(sha256sum "$ISO_PATH" | awk '{ print $1 }')
+printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
+
+{
+  printf 'ISO: %s\n' "$ISO_PATH"
+  printf 'bytes: %s\n' "$ISO_BYTES"
+  printf 'MiB: %s\n' "$ISO_MIB"
+  printf 'limit_bytes: %s\n' "$ISO_MAX_BYTES"
+  printf 'sha256: %s\n' "$ISO_SHA256"
+  printf 'ubuntu_release: %s\n' "$UBUNTU_RELEASE"
+  printf 'ubuntu_codename: %s\n' "$UBUNTU_CODENAME"
+  printf 'kernel_version: %s\n' "$KERNEL_VERSION"
+  printf 'installed_packages: %s\n' "$(wc -l < "$OUT_DIR/package-manifest.txt")"
+} > "$OUT_DIR/iso-size.txt"
+
+BUILD_END=$(date -u +%s)
+BUILD_SECONDS=$(( BUILD_END - BUILD_START ))
+{
+  printf 'build_start_utc: %s\n' "$(date -u -d "@$BUILD_START" +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'build_end_utc: %s\n' "$(date -u -d "@$BUILD_END" +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'duration_seconds: %s\n' "$BUILD_SECONDS"
+  printf 'kernel_version: %s\n' "$KERNEL_VERSION"
+  printf 'iso_bytes: %s\n' "$ISO_BYTES"
+  printf 'iso_sha256: %s\n' "$ISO_SHA256"
+  printf 'base_packages_requested: %s\n' "${#BASE_PKGS[@]}"
+  printf 'installed_packages_total: %s\n' "$(wc -l < "$OUT_DIR/package-manifest.txt")"
+} > "$OUT_DIR/build-report.txt"
+
+log "完成：$ISO_PATH（$ISO_MIB MiB，$BUILD_SECONDS 秒）"

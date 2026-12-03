@@ -1,0 +1,44 @@
+# 基础镜像保留清单（FP-01 / TASK-02 基线，机器可读）
+#
+# 格式：每行一个 Debian 包名，行内 `#` 之后为理由与责任人（人读，不参与解析）。
+# 消费方：scripts/build-iso.sh 用 `apt-get install --no-install-recommends` 安装本清单；
+#         scripts/check-config.sh 校验格式、重复项，以及与 package-remove.txt 无交集。
+# 约束：本清单是"显式安装"集合，不是最终包清单；最终清单由 CI 产出的 package-manifest.txt 给出。
+# 责任人：dev-agent；增删需评审，禁止裁剪项见 kernel-capabilities.tsv。
+#
+# 设计口径：不装推荐包（--no-install-recommends），由清单显式表达保留项。
+
+# --- init 与内核（D-01=a3：官方内核优先） ---
+systemd                     # PID1、cgroup v2、单元管理；责任人 dev-agent
+systemd-sysv                # /sbin/init 指向 systemd；责任人 dev-agent
+udev                        # 设备节点管理，veth/网络命名空间依赖；责任人 dev-agent
+dbus                        # systemd 依赖的系统总线；责任人 dev-agent
+kmod                        # modprobe/lsmod，veth、tc、抓包模块加载前提；责任人 dev-agent
+initramfs-tools             # initramfs 生成框架，casper 依赖；责任人 dev-agent
+zstd                        # initramfs 压缩后端（initramfs-tools 仅推荐依赖，必须显式保留）；责任人 dev-agent
+linux-image-generic         # 官方 generic 内核（含模块、BTF、固件、微码）；责任人 dev-agent
+
+# --- 现场只读系统（live 介质） ---
+casper                      # casper 现场启动，挂载 squashfs 并提供 live 用户；责任人 dev-agent
+
+# --- 基础用户空间 ---
+bash                        # 交互与脚本 shell；责任人 dev-agent
+coreutils                   # 基础文件工具；责任人 dev-agent
+util-linux                  # mount/nsenter/lsns 等，netns 操作依赖；责任人 dev-agent
+procps                      # ps/free，FP-05 空载内存测量依赖；责任人 dev-agent
+less                        # 日志查看；责任人 dev-agent
+apt                         # 软件包管理与在线升级（FP-09）；责任人 dev-agent
+ubuntu-keyring              # APT 源信任链；责任人 dev-agent
+ca-certificates             # TLS 源验证；责任人 dev-agent
+
+# --- 基础设施能力运行前提（FP-14 ~ FP-17） ---
+iproute2                    # ip/tc：veth、netns、qdisc、mirred 必需；责任人 dev-agent
+iputils-ping                # 二层/三层连通性验证；责任人 dev-agent
+netbase                     # 协议与服务名表；责任人 dev-agent
+ethtool                     # 网卡驱动与特性查询（XDP 原生模式确认）；责任人 dev-agent
+
+# --- Phase 2 待引入（仅记录意图，本阶段不安装） ---
+# openssh-server            # FP-12：唯一放行服务，随 TASK-13 安全基线一并加固
+# netplan.io                # FP-12/FP-14：网络配置基线（DHCP/静态）
+# apparmor                  # FP-12：默认启用的 LSM，需确认不阻断 eBPF/XDP
+# auditd                    # FP-12：审计日志，登录与提权事件可查
