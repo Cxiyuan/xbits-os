@@ -1,7 +1,7 @@
 # 内核能力保留基线（FP-13 / TASK-15）
 
-- 对应规格：`nsm/doc/feature-spec-os-base.md` v0.3 第 5 节
-- 机器可读清单：`nsm/config/kernel-capabilities.tsv`
+- 对应规格：`design/feature-spec-os-base.md` v0.3 第 5 节
+- 机器可读清单：`build/config/kernel-capabilities.tsv`
 - 责任人：dev-agent（清单维护与构建期校验）；运行期能力验证由测试 Agent 执行
 - 状态：Phase 1 已落地构建期校验；运行期验证见 TASK-16 ~ TASK-18
 
@@ -35,7 +35,7 @@
 
 ## 3. 构建期验证（本期已实现）
 
-`nsm/scripts/verify-kernel-capabilities.sh` 在构建流程中执行两次，两次校验对象不同：
+`build/scripts/verify-kernel-capabilities.sh` 在构建流程中执行两次，两次校验对象不同：
 
 1. 对 debootstrap + 安装后的 rootfs：解析 `/boot/config-<ver>`，逐项比对符号期望值，并检查 `m`
    项对应的模块文件（`/lib/modules/<ver>/**/<module>.ko*`）。缺失任一项即中断构建。
@@ -47,8 +47,8 @@
 验证报告随 CI 产物上传（`kernel-capabilities-report.txt`），逐行给出
 `domain / symbol / expected / actual / module / status`。
 
-模块级保留/裁除决策单独记录在 `nsm/config/kernel-modules.txt`，由
-`nsm/scripts/apply-kernel-module-policy.sh` 在 rootfs 阶段执行（keep 项断言存在、remove 项删除并
+模块级保留/裁除决策单独记录在 `build/config/kernel-modules.txt`，由
+`build/scripts/apply-kernel-module-policy.sh` 在 rootfs 阶段执行（keep 项断言存在、remove 项删除并
 复验），其 keep 集合必须覆盖本 TSV 中全部 `m` 项模块（由 `check-config.sh` 静态校验）。
 
 ## 4. 运行期验证（后续任务）

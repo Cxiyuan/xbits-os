@@ -4,15 +4,16 @@
 
 - 目标平台：Ubuntu 26.04 LTS（resolute）x86_64，UEFI
 - 交付物：裁剪清单、内核能力保留基线、CI 自动构建的最小化基础 ISO
-- 详细说明：见 [nsm/README.md](nsm/README.md)
+- 详细说明：见 [build/README.md](build/README.md)
 
 ## 快速入口
 
 | 内容 | 路径 |
 |---|---|
-| 构建入口脚本 | `nsm/scripts/build-iso.sh` |
-| 裁剪与能力清单 | `nsm/config/` |
+| 构建入口脚本 | `build/scripts/build-iso.sh` |
+| 裁剪与能力清单 | `build/config/` |
 | CI 工作流 | `.github/workflows/os-base-iso.yml` |
+| 需求与验收文档（仅本地） | `design/` |
 
 ## 开发约束
 

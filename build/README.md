@@ -5,14 +5,14 @@
 
 当前阶段交付（对应 FP-01 / FP-02 / FP-13 的 Phase 1 部分）：
 
-1. 机器可读的裁剪清单（软件包、默认服务、监听端口、内核模块）与内核能力保留基线（`nsm/config/`）。
+1. 机器可读的裁剪清单（软件包、默认服务、监听端口、内核模块）与内核能力保留基线（`build/config/`）。
 2. GitHub Actions 自动构建可校验的基础 ISO，含体积门禁与完整性校验。
 3. 仓库骨架、构建入口脚本与本说明。
 
 ## 目录结构
 
 ```
-nsm/
+build/
 ├── README.md                        本文件
 ├── config/
 │   ├── iso-profile.conf             构建 profile（发行版、源、卷标、体积上限、压缩）
@@ -23,16 +23,17 @@ nsm/
 │   ├── kernel-modules.txt           内核模块保留/裁除清单（模块级决策，构建期执行）
 │   ├── kernel-capabilities.tsv      内核能力保留基线（符号级，禁止裁剪）
 │   └── kernel-capabilities.md       能力域映射、验证方法与责任人
-├── scripts/
-│   ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> squashfs -> UEFI ISO -> 校验
-│   ├── check-upstream-release.sh    上游 26.04 归档可用性前置检查
-│   ├── check-config.sh              清单/脚本/工作流静态校验（CI 第一道门禁）
-│   ├── apply-kernel-module-policy.sh 按清单裁除模块并断言保留项存在
-│   ├── verify-kernel-capabilities.sh 内核配置符号 + 模块文件校验
-│   ├── verify-iso.sh                ISO 体积、El Torito 引导镜像内容、squashfs、initramfs 校验
-│   └── apply-service-policy.sh      systemd 单元 mask 与断言
-└── （nsm/doc/ 为产品经理本地文档，不入库）
+└── scripts/
+    ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> squashfs -> UEFI ISO -> 校验
+    ├── check-upstream-release.sh    上游 26.04 归档可用性前置检查
+    ├── check-config.sh              清单/脚本/工作流静态校验（CI 第一道门禁）
+    ├── apply-kernel-module-policy.sh 按清单裁除模块并断言保留项存在
+    ├── verify-kernel-capabilities.sh 内核配置符号 + 模块文件校验
+    ├── verify-iso.sh                ISO 体积、El Torito 引导镜像内容、squashfs、initramfs 校验
+    └── apply-service-policy.sh      systemd 单元 mask 与断言
 ```
+
+需求与验收文档位于仓库根目录 `design/`（仅本地保留，不入库）；测试用例位于 `test/`（测试 Agent 独占）。
 
 ## 构建方式（只允许 CI）
 
@@ -92,4 +93,4 @@ nsm/
 | 补丁来源（官方归档/ESM） | FP-09 | 当前构建期使用官方归档 + 安全源，长期源待产品确认 |
 | 硬件型号与 XDP 原生网卡 | FP-11/FP-14 | 决定固件子包裁剪与验证机型 |
 | 下游能力清单书面确认 | FP-13 | 清单内容已按规格第 5 节落地，待下游确认 |
-| `test-ownership.yml` 工作流 | 流程 | AGENTS.md 要求校验 `nsm/tests/**` 提交尾注，当前仓库尚无该工作流 |
+| `test-ownership.yml` 工作流 | 流程 | AGENTS.md 要求校验 `test/**` 提交尾注，当前仓库尚无该工作流 |
