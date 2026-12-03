@@ -58,8 +58,10 @@ keep xt_conntrack    # 兼容 xtables 连接跟踪匹配
 
 # --- 本期裁除（遗留协议，服务器底座不使用；均非能力基线模块） ---
 # 每组按依赖闭包整体裁除，避免保留项引用已删除的依赖模块。
+# 注意：ppp_generic 在 Ubuntu 26.04 generic 内核（7.0.0-44-generic）中内建（=y），
+#       无法通过删除 .ko 裁除，故不列入 remove（构建期会拒绝裁除内建模块）；
+#       其余 PPP 模块依赖该内建核心，单独裁除是安全的。
 remove floppy         # 软驱驱动，UEFI 服务器不使用（无反向依赖）
-remove ppp_generic    # PPP 协议栈核心（整组裁除）
 remove ppp_async      # PPP 异步串口通道
 remove ppp_synctty    # PPP 同步串口通道
 remove ppp_deflate    # PPP 压缩
