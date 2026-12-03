@@ -3,10 +3,10 @@
 AGENTS.md
 
 # 需求与验收文档仅本地保留（产品经理产出，不入库）
-nsm/doc/
+design/
 
 # 构建输出与中间产物
 out/
-nsm/.build/
+build/.build/
 *.iso
 *.squashfs
