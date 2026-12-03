@@ -423,7 +423,7 @@ check_installer_layer() {
     fail "installer-snaps: 文件不存在 $snap_list"
     return 0
   fi
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n $line ]]; do
     line_no=$((line_no + 1))
     [[ -z $line || ${line:0:1} == "#" ]] && continue
     field_count=$(awk -F'\t' '{ print NF }' <<< "$line")

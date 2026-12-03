@@ -174,7 +174,7 @@ SNAP_TABLE="$WORK_DIR/installer-snaps-table.txt"
   printf '%-14s %-10s %-12s %s\n' "snap" "revision" "bytes" "sha3-384"
 } > "$SNAP_TABLE"
 SNAP_COUNT=0
-while IFS=$'\t' read -r name id revision size sha3 url; do
+while IFS=$'\t' read -r name id revision size sha3 url || [[ -n ${name:-} ]]; do
   [[ -n ${name:-} ]] || continue
   [[ $name == \#* ]] && continue
   [[ -n ${id:-} && -n ${revision:-} && -n ${size:-} && -n ${sha3:-} && -n ${url:-} ]] \
