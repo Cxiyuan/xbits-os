@@ -379,7 +379,7 @@ xorriso -as mkisofs \
   -iso-level 3 \
   -r -J -joliet-long \
   -V "$ISO_LABEL" \
-  -e boot/efi.img -no-emphasis \
+  -e boot/efi.img \
   -isohybrid-gpt-basdat \
   -o "$ISO_PATH" "$ISOROOT"
 
