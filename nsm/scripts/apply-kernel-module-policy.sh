@@ -118,11 +118,12 @@ while IFS= read -r line; do
 
   case $action in
     keep)
-      if is_builtin_module "$module"; then
-        printf '%-20s %-8s %s\n' "$module" "keep" "builtin"
-        keep_ok=$((keep_ok + 1))
-      elif module_file_exists "$module"; then
+      # 有 .ko 即模块；否则看内建清单。两者都无才算缺失。
+      if module_file_exists "$module"; then
         printf '%-20s %-8s %s\n' "$module" "keep" "present"
+        keep_ok=$((keep_ok + 1))
+      elif is_builtin_module "$module"; then
+        printf '%-20s %-8s %s\n' "$module" "keep" "builtin"
         keep_ok=$((keep_ok + 1))
       else
         printf '%-20s %-8s %s\n' "$module" "keep" "MISSING"
@@ -131,15 +132,16 @@ while IFS= read -r line; do
       fi
       ;;
     remove)
-      if is_builtin_module "$module"; then
-        printf '%-20s %-8s %s\n' "$module" "remove" "BUILTIN-REMOVE"
-        violations=$((violations + 1))
-        continue
-      fi
       mapfile -t files < <(list_module_files "$module")
       if (( ${#files[@]} == 0 )); then
-        printf '%-20s %-8s %s\n' "$module" "remove" "absent"
-        remove_absent=$((remove_absent + 1))
+        # 没有 .ko 但被编译进内核时无法裁除；清单错误，必须显式失败。
+        if is_builtin_module "$module"; then
+          printf '%-20s %-8s %s\n' "$module" "remove" "BUILTIN-REMOVE"
+          violations=$((violations + 1))
+        else
+          printf '%-20s %-8s %s\n' "$module" "remove" "absent"
+          remove_absent=$((remove_absent + 1))
+        fi
         continue
       fi
       for file in "${files[@]}"; do
