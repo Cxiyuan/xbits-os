@@ -94,7 +94,11 @@ fi
 if [[ $TORITO != *"efi.img"* ]]; then
   die "El Torito 未包含 boot/efi.img，UEFI 引导镜像缺失"
 fi
-printf '引导记录: El Torito + boot/efi.img 存在\n'
+if [[ $TORITO != *"UEFI"* ]]; then
+  die "El Torito 引导项未标记为 UEFI 平台"
+fi
+printf '引导记录: El Torito + boot/efi.img（UEFI）\n'
+printf '%s\n' "$TORITO"
 
 log "提取 ISO 内关键产物"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/vmlinuz "$TMP_DIR/vmlinuz"
