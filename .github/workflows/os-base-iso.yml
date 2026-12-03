@@ -39,6 +39,42 @@ jobs:
       - name: 清单与一致性校验
         run: bash nsm/scripts/check-config.sh
 
+      - name: 自检：禁用模式检查必须拦截
+        # 负向测试：临时注入一个禁用参数，check-config.sh 必须失败，否则说明反绕过检查失效。
+        # 注入内容用变量拼接，避免本工作流自身命中模式扫描（扫描范围含 .github/workflows）。
+        run: |
+          set -euo pipefail
+          flag="--allow-"
+          flag+="unauthenticated"
+          script_probe="nsm/scripts/zz-audit-probe.sh"
+          workflow_probe=".github/workflows/zz-audit-probe.yml"
+          cleanup() {
+            rm -f "$script_probe" "$workflow_probe"
+          }
+          trap cleanup EXIT
+
+          printf '#!/usr/bin/env bash\napt-get install -y %s pkg\n' "$flag" > "$script_probe"
+          if output=$(bash nsm/scripts/check-config.sh 2>&1); then
+            printf '负向自检失败：scripts 目录注入的禁用参数未被拦截\n' >&2
+            exit 1
+          fi
+          if ! grep -qF -- "$flag" <<< "$output"; then
+            printf '负向自检失败：check-config.sh 因其他原因失败，未命中注入项\n%s\n' "$output" >&2
+            exit 1
+          fi
+          rm -f "$script_probe"
+
+          printf 'run: set +%s\n' 'e' > "$workflow_probe"
+          if output=$(bash nsm/scripts/check-config.sh 2>&1); then
+            printf '负向自检失败：.github/workflows 注入的禁用模式未被拦截\n' >&2
+            exit 1
+          fi
+          if ! grep -q '禁用模式' <<< "$output"; then
+            printf '负向自检失败：check-config.sh 未报告禁用模式命中\n%s\n' "$output" >&2
+            exit 1
+          fi
+          printf '负向自检通过：scripts 与 .github/workflows 中的禁用模式均被拦截\n'
+
       - name: ShellCheck
         run: shellcheck --severity=warning -x nsm/scripts/*.sh
 
@@ -90,11 +126,15 @@ jobs:
           test -f "/usr/share/debootstrap/scripts/$UBUNTU_CODENAME"
 
       - name: 构建并校验 ISO
+        # 主日志落盘并随 artifact 上传，便于失败时定位具体步骤（run 日志会过期）。
         run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
           df -h /
           sudo bash nsm/scripts/build-iso.sh \
             --work-dir "$RUNNER_TEMP/os-base-build" \
-            --out-dir "$GITHUB_WORKSPACE/out"
+            --out-dir "$GITHUB_WORKSPACE/out" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/out/build-iso.log"
           df -h /
 
       - name: 汇总构建结果
@@ -126,6 +166,7 @@ jobs:
             out/*.iso
             out/*.sha256
             out/*.txt
+            out/*.log
           if-no-files-found: warn
           compression-level: 0
           retention-days: 14

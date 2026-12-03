@@ -1,0 +1,75 @@
+# 内核模块保留 / 裁除清单（FP-01 / TASK-02，机器可读）
+#
+# 与 kernel-capabilities.tsv 的分工：
+#   kernel-capabilities.tsv  内核配置符号基线（CONFIG_* 是否 y/m、禁止裁剪），由
+#                            verify-kernel-capabilities.sh 在构建期比对；
+#   kernel-modules.txt       模块级决策清单（.ko 保留或裁除），由
+#                            apply-kernel-module-policy.sh 在构建期执行并复验。
+#
+# 格式：每行 2 个字段，空白分隔；行内 `#` 之后为理由与责任人（人读，不参与解析）。
+#   <action> <module>
+#     keep     禁止裁剪：构建期断言模块存在（内建或 .ko 文件），缺失即失败
+#     remove   本期裁除：构建期从 /lib/modules/<ver> 删除，并复验不再存在；
+#              内建（=y）模块不可裁除，若清单误列则构建失败
+# 覆盖范围：能力基线（kernel-capabilities.tsv 中 expect=m 的模块必须出现在 keep）
+# 与引导/存储/虚拟化关键模块的保留决策，以及本期明确裁除的遗留协议模块。
+# 未列出的模块维持发行版 linux-image-generic 默认，既不承诺保留也不裁除。
+# 消费方：scripts/check-config.sh（格式与基线一致性）、
+#         scripts/apply-kernel-module-policy.sh（构建期执行）。
+# 责任人：dev-agent。删除 keep 项或新增 remove 项需评审。
+
+# --- 基础设施能力（与 kernel-capabilities.tsv 的 m 项一致，禁止裁剪） ---
+keep veth            # veth pair，抓包路径与后端对接（FP-15/FP-17）
+keep bridge          # 网桥，多命名空间组合场景（FP-15）
+keep dummy           # 占位虚拟设备，路径编排与测试
+keep sch_ingress     # tc 入向 qdisc（FP-16）
+keep cls_bpf         # tc eBPF 分类器（FP-14/FP-16）
+keep act_mirred      # tc 流量镜像（FP-16）
+keep act_bpf         # tc eBPF action（FP-14/FP-16）
+keep overlay         # casper 可写层（overlayfs）
+keep isofs           # 读取 ISO/U 盘介质
+
+# --- 引导与存储前提（缺失会导致 live 介质不可引导） ---
+keep loop            # loop 设备挂载 squashfs
+keep ext4            # 根分区文件系统（安装后）
+keep xfs             # 服务器通用文件系统
+keep nvme            # NVMe 存储
+keep virtio_pci      # V1 虚拟基准机 virtio 总线
+keep virtio_blk      # V1 虚拟磁盘
+keep virtio_scsi     # V1 虚拟 SCSI 控制器
+keep virtio_net      # V1 虚拟网卡
+keep virtio_console  # V1 串口/控制台
+
+# --- 网络基础能力（下游业务运行前提，不属于禁止裁剪符号基线） ---
+keep tun             # 隧道设备，后端对接常见形态
+keep macvlan         # 网卡虚拟化，抓包旁路场景
+keep ipvlan          # 网卡虚拟化，抓包旁路场景
+keep 8021q           # VLAN 标签，二层对接
+keep vxlan           # 跨主机三层可达（FP-17 基础能力）
+keep geneve          # 跨主机三层可达（FP-17 基础能力）
+keep bonding         # 双网卡绑定，R1 硬件兼容
+keep nf_conntrack    # 连接跟踪，netfilter 前提
+keep nf_nat          # NAT，转发场景
+keep nf_tables       # nftables 后端
+keep nft_ct          # nftables 连接跟踪表达式
+keep iptable_filter  # 兼容 iptables 过滤表
+keep iptable_nat     # 兼容 iptables NAT 表
+keep xt_conntrack    # 兼容 xtables 连接跟踪匹配
+
+# --- 本期裁除（遗留协议，服务器底座不使用；均非能力基线模块） ---
+# 每组按依赖闭包整体裁除，避免保留项引用已删除的依赖模块。
+remove floppy         # 软驱驱动，UEFI 服务器不使用（无反向依赖）
+remove ppp_generic    # PPP 协议栈核心（整组裁除）
+remove ppp_async      # PPP 异步串口通道
+remove ppp_synctty    # PPP 同步串口通道
+remove ppp_deflate    # PPP 压缩
+remove ppp_mppe       # PPP 加密
+remove bsd_comp       # PPP BSD 压缩
+remove pppoe          # PPPoE，无拨号场景
+remove pppox          # PPP over Ethernet/socket 框架
+remove pppol2tp       # L2TP over PPP
+remove l2tp_ppp       # PPP over L2TP
+remove appletalk      # AppleTalk 遗留协议
+remove ipddp          # AppleTalk over IP 隧道（依赖 appletalk）
+remove x25            # X.25 遗留广域网协议（依赖 lapb，lapb 保留）
+remove x25_asy        # X.25 over 异步串口（依赖 x25）

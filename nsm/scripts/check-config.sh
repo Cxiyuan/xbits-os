@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 静态校验：清单格式、清单之间的一致性、内核能力清单完整性、脚本禁用模式、工作流存在性。
+# 静态校验：清单格式、清单之间的一致性、内核能力清单完整性、监听端口策略、
+# 内核模块策略、脚本与工作流中的禁用模式、工作流存在性。
 # 由 CI 在构建前执行；任一失败即阻断构建。本地禁止运行。
 set -Eeuo pipefail
 
@@ -35,6 +36,11 @@ profile_get() {
 # 解析清单：去注释、去首尾空白、取第一字段。
 list_tokens() {
   awk '{ sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) print $1 }' "$1"
+}
+
+# 解析清单：去注释、去首尾空白，输出整行（多字段清单使用）。
+list_lines() {
+  awk '{ sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) print }' "$1"
 }
 
 validate_tokens() {
@@ -234,9 +240,145 @@ check_kernel_capabilities() {
   info "kernel-capabilities: $rows 条能力项，8 个 domain（规格第 5 节六类能力 + boot 引导前提）"
 }
 
+check_listen_ports() {
+  local file="$CONFIG_DIR/listen-ports.txt"
+  local line line_no=0 proto port service policy extra key total=0 allow_count=0 deny_count=0
+  local -A seen=()
+
+  if [[ ! -f $file ]]; then
+    fail "listen-ports: 文件不存在 $file"
+    return 0
+  fi
+  while IFS= read -r line; do
+    line_no=$((line_no + 1))
+    read -r proto port service policy extra <<< "$line"
+    if [[ -n $extra ]]; then
+      fail "listen-ports:$line_no 字段过多（应为 4 个：proto port service policy）"
+      continue
+    fi
+    total=$((total + 1))
+    case $proto in
+      tcp|udp) ;;
+      *) fail "listen-ports:$line_no 非法协议 '$proto'（tcp|udp）" ;;
+    esac
+    if [[ ! $port =~ ^[0-9]+$ ]]; then
+      fail "listen-ports:$line_no 非法端口 '$port'"
+    elif (( 10#$port < 1 || 10#$port > 65535 )); then
+      fail "listen-ports:$line_no 端口超出范围 '$port'"
+    fi
+    if [[ ! $service =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+      fail "listen-ports:$line_no 非法服务名 '$service'"
+    fi
+    case $policy in
+      allow)
+        allow_count=$((allow_count + 1))
+        # FP-01 验收标准 3：除 SSH 外无放行项。
+        if [[ $proto != "tcp" || $port != "22" || $service != "ssh" ]]; then
+          fail "listen-ports:$line_no 仅允许 SSH(22/tcp) 放行，发现放行项 '$proto $port $service'"
+        fi
+        ;;
+      deny)
+        deny_count=$((deny_count + 1))
+        ;;
+      *)
+        fail "listen-ports:$line_no 非法策略 '$policy'（allow|deny）"
+        ;;
+    esac
+    key="$proto|$port|$service"
+    if [[ -n ${seen[$key]:-} ]]; then
+      fail "listen-ports:$line_no 重复条目: $key"
+    fi
+    seen[$key]=1
+  done < <(list_lines "$file")
+
+  if (( total == 0 )); then
+    fail "listen-ports: 清单为空"
+  fi
+  if (( allow_count != 1 )); then
+    fail "listen-ports: 必须且只能放行 SSH(22/tcp)，当前放行 $allow_count 项"
+  fi
+  info "listen-ports: $total 个端口条目，放行 $allow_count（SSH），拒绝 $deny_count"
+}
+
+check_kernel_modules() {
+  local file="$CONFIG_DIR/kernel-modules.txt"
+  local tsv="$CONFIG_DIR/kernel-capabilities.tsv"
+  local line line_no=0 action module extra key keep_count=0 remove_count=0
+  local -A seen=()
+  local -A keep_set=()
+  local -a fields=()
+
+  if [[ ! -f $file ]]; then
+    fail "kernel-modules: 文件不存在 $file"
+    return 0
+  fi
+  while IFS= read -r line; do
+    line_no=$((line_no + 1))
+    read -r action module extra <<< "$line"
+    if [[ -n $extra ]]; then
+      fail "kernel-modules:$line_no 字段过多（应为 2 个：action module，理由写在 # 之后）"
+      continue
+    fi
+    case $action in
+      keep|remove) ;;
+      *)
+        fail "kernel-modules:$line_no 非法动作 '$action'（keep|remove）"
+        continue
+        ;;
+    esac
+    if [[ ! $module =~ ^[a-z0-9_]+$ ]]; then
+      fail "kernel-modules:$line_no 非法模块名 '$module'"
+      continue
+    fi
+    key="$action|$module"
+    if [[ -n ${seen[$key]:-} ]]; then
+      fail "kernel-modules:$line_no 重复条目: $key"
+    fi
+    seen[$key]=1
+    if [[ $action == "keep" ]]; then
+      keep_set[$module]=1
+      keep_count=$((keep_count + 1))
+    else
+      remove_count=$((remove_count + 1))
+    fi
+  done < <(list_lines "$file")
+
+  if (( keep_count < 10 )); then
+    fail "kernel-modules: keep 项过少（$keep_count），无法覆盖基础设施与引导所需模块"
+  fi
+  if (( remove_count == 0 )); then
+    fail "kernel-modules: 缺少 remove 决策项"
+  fi
+
+  # 禁止裁剪：能力基线中要求以模块形式存在的符号，其模块必须列入 keep。
+  if [[ -f $tsv ]]; then
+    while IFS= read -r line; do
+      if [[ -z $line || ${line:0:1} == "#" ]]; then
+        continue
+      fi
+      IFS=$'\t' read -r -a fields <<< "$line"
+      module=${fields[3]:-}
+      if [[ -n $module && $module != "-" && -z ${keep_set[$module]:-} ]]; then
+        fail "kernel-modules: 能力基线模块 '$module' 未列入 keep（$tsv）"
+      fi
+    done < "$tsv"
+  fi
+
+  # keep 与 remove 不得冲突（同一模块只能一个决策）。
+  for module in "${!keep_set[@]}"; do
+    if [[ -n ${seen["remove|$module"]:-} ]]; then
+      fail "kernel-modules: 模块 '$module' 同时被标记为 keep 与 remove"
+    fi
+  done
+
+  info "kernel-modules: keep $keep_count 个，remove $remove_count 个"
+}
+
 check_scripts() {
-  local script hit pattern scan_tmp
+  local script hit pattern rc scan_tmp scan_file
+  local -a scan_files=()
   scan_tmp=$(mktemp)
+
   for script in "$SCRIPT_DIR"/*.sh; do
     if [[ ! -f $script ]]; then
       continue
@@ -246,12 +388,32 @@ check_scripts() {
     fi
   done
 
+  # 扫描范围：scripts 目录下的全部 shell 脚本 + CI 工作流（工作流 run 块同样是绕过入口）。
+  # 排除本检查器自身：它必须包含这些模式字符串才能扫描它们。
+  for scan_file in "$SCRIPT_DIR"/*.sh "$REPO_DIR"/.github/workflows/*.yml "$REPO_DIR"/.github/workflows/*.yaml; do
+    if [[ ! -f $scan_file || $scan_file == "$SCRIPT_DIR/check-config.sh" ]]; then
+      continue
+    fi
+    scan_files+=("$scan_file")
+  done
+  if (( ${#scan_files[@]} == 0 )); then
+    fail "禁用模式扫描目标为空"
+    rm -f "$scan_tmp"
+    return 0
+  fi
+
   # 禁用模式：掩盖失败、跳过检查、放宽校验的做法。
+  # 用 -e 传入模式，避免以 -- 开头的模式被 grep 当作选项而静默失效。
   for pattern in '\|\| true' 'set \+e' 'shellcheck disable' '--allow-unauthenticated' '--force-yes'; do
-    if grep -RInE --exclude='check-config.sh' "$pattern" "$SCRIPT_DIR" > "$scan_tmp"; then
+    rc=0
+    grep -InE -e "$pattern" "${scan_files[@]}" > "$scan_tmp" || rc=$?
+    if (( rc == 0 )); then
       while IFS= read -r hit; do
-        fail "脚本命中禁用模式 '$pattern': $hit"
+        fail "命中禁用模式 '$pattern'（$hit）"
       done < "$scan_tmp"
+    elif (( rc != 1 )); then
+      # grep 退出码 2 等代表扫描本身出错，此时无法证明清单干净，必须失败而不是放过。
+      fail "禁用模式扫描出错（grep 退出码 $rc），无法确认 '$pattern' 不存在"
     fi
   done
   rm -f "$scan_tmp"
@@ -259,13 +421,15 @@ check_scripts() {
   if [[ ! -f "$REPO_DIR/.github/workflows/os-base-iso.yml" ]]; then
     fail "缺少构建工作流: .github/workflows/os-base-iso.yml"
   fi
-  info "scripts: shebang、禁用模式、工作流存在性"
+  info "scripts: shebang、禁用模式（scripts + .github/workflows）、工作流存在性"
 }
 
 check_profile
 check_package_lists
 check_service_list
 check_kernel_capabilities
+check_kernel_modules
+check_listen_ports
 check_scripts
 
 if (( FAILURES > 0 )); then

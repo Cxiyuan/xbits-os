@@ -1,0 +1,36 @@
+# 默认监听端口与入站放行清单（FP-01 验收标准 3，机器可读）
+#
+# 格式：每行 4 个字段，空白分隔；行内 `#` 之后为理由（人读，不参与解析）。
+#   <proto> <port> <service> <policy>
+#     proto    tcp | udp
+#     port     1-65535
+#     service  服务名，小写字母/数字/连字符
+#     policy   allow（放行入站）| deny（禁止）
+# 语义：未列出的端口一律按默认拒绝处理；allow 项只允许 SSH，新增放行项需产品经理评审（FP-12）。
+# 消费方：scripts/check-config.sh（存在性、格式与"仅 SSH 放行"断言）。
+# 责任人：dev-agent；放行项变更属 FP-12 安全基线范围。
+#
+# Phase 1 现状：base-packages.txt 尚未安装 openssh-server（FP-12/TASK-13 引入）。
+# 本清单定义基线目标：除 SSH 外无放行项，其余端口一律拒绝。
+# 校验口径：check-config.sh 断言 allow 项有且只有 tcp/22/ssh 一条。
+
+# --- 唯一放行的入站服务 ---
+tcp 22 ssh allow        # FP-12/TASK-13：唯一放行的入站服务（当前镜像尚未安装，TASK-13 引入后生效）
+
+# --- 显式拒绝（默认镜像中不得监听/放行） ---
+tcp 21 ftp deny
+tcp 23 telnet deny
+tcp 25 smtp deny
+tcp 80 http deny
+tcp 443 https deny
+tcp 445 smb deny
+tcp 2049 nfs deny
+tcp 3306 mysql deny
+tcp 5432 postgresql deny
+tcp 6379 redis deny
+udp 53 dns deny
+udp 67 dhcp-server deny
+udp 68 dhcp-client deny
+udp 69 tftp deny
+udp 123 ntp deny
+udp 161 snmp deny

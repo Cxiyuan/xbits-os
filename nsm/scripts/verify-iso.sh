@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 校验最终 ISO：体积门禁、UEFI 引导记录、squashfs 完整性、内容与内核能力基线一致性。
+# 校验最终 ISO：体积门禁、El Torito 引导记录与 boot/efi.img 内引导程序、
+# squashfs/initramfs 完整性、内核能力基线符号一致性。
 # 用法：verify-iso.sh --iso <文件> --kernel-version <ver> --tsv <内核能力清单>
 # 失败即非零退出。本地禁止运行。
 set -Eeuo pipefail
@@ -100,14 +101,40 @@ fi
 printf '引导记录: El Torito + boot/efi.img（UEFI）\n'
 printf '%s\n' "$TORITO"
 
+# 真正校验 El Torito 指向的引导镜像内容，而不是 ISO 根目录下的副本。
+log "校验 boot/efi.img 内的 EFI 引导程序"
+xorriso -osirrox on -indev "$ISO_PATH" -extract /boot/efi.img "$TMP_DIR/efi.img" \
+  || die "无法从 ISO 提取 /boot/efi.img"
+[[ -s "$TMP_DIR/efi.img" ]] || die "boot/efi.img 为空"
+EFI_IMG_TYPE=$(file -b "$TMP_DIR/efi.img")
+if [[ $EFI_IMG_TYPE != *FAT* ]]; then
+  die "boot/efi.img 不是 FAT 文件系统: $EFI_IMG_TYPE"
+fi
+if ! mdir -i "$TMP_DIR/efi.img" ::/EFI/BOOT > "$TMP_DIR/efi-dir.txt" 2>&1; then
+  die "boot/efi.img 内无法列出 EFI/BOOT 目录: $(cat "$TMP_DIR/efi-dir.txt")"
+fi
+if ! grep -qi 'BOOTX64' "$TMP_DIR/efi-dir.txt"; then
+  die "boot/efi.img 的 EFI/BOOT 下缺少 BOOTX64.EFI"
+fi
+mcopy -i "$TMP_DIR/efi.img" ::/EFI/BOOT/BOOTX64.EFI "$TMP_DIR/BOOTX64.EFI" \
+  || die "无法从 boot/efi.img 提取 BOOTX64.EFI"
+EFI_BYTES=$(stat -c %s "$TMP_DIR/BOOTX64.EFI")
+if (( EFI_BYTES < 102400 )); then
+  die "boot/efi.img 内 BOOTX64.EFI 异常偏小: $EFI_BYTES 字节"
+fi
+BOOTX64_TYPE=$(file -b "$TMP_DIR/BOOTX64.EFI")
+if [[ $BOOTX64_TYPE != *PE32+* ]]; then
+  die "boot/efi.img 内 BOOTX64.EFI 不是 PE32+ EFI 可执行文件: $BOOTX64_TYPE"
+fi
+printf '引导镜像 boot/efi.img: FAT 文件系统，含 EFI/BOOT/BOOTX64.EFI（%s 字节）\n' "$EFI_BYTES"
+
 log "提取 ISO 内关键产物"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/vmlinuz "$TMP_DIR/vmlinuz"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/initrd "$TMP_DIR/initrd"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/filesystem.squashfs "$TMP_DIR/filesystem.squashfs"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /.disk/info "$TMP_DIR/disk-info"
-xorriso -osirrox on -indev "$ISO_PATH" -extract /EFI/BOOT/BOOTX64.EFI "$TMP_DIR/BOOTX64.EFI"
 
-for artifact in vmlinuz initrd filesystem.squashfs disk-info BOOTX64.EFI; do
+for artifact in vmlinuz initrd filesystem.squashfs disk-info; do
   [[ -s "$TMP_DIR/$artifact" ]] || die "ISO 缺少或内容为空: $artifact"
 done
 
@@ -148,6 +175,8 @@ fi
 printf 'initramfs: casper 脚本存在\n'
 
 log "对 ISO 内内核配置复验能力基线"
+# 本阶段只复验符号：模块文件存在性已在 rootfs 阶段（verify-kernel-capabilities.sh --root）
+# 校验，最终产物阶段 m 项的模块检查显示为 skipped。
 unsquashfs -cat "$TMP_DIR/filesystem.squashfs" "boot/config-$KERNEL_VERSION" > "$TMP_DIR/kernel-config" \
   || die "squashfs 中无法读取内核配置"
 bash "$SCRIPT_DIR/verify-kernel-capabilities.sh" --config "$TMP_DIR/kernel-config" --tsv "$TSV_FILE"

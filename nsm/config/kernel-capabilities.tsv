@@ -11,7 +11,10 @@
 #
 # 语义：这些符号/模块是规格第 5 节基础设施能力的落地映射，标记为"禁止裁剪"。
 #       构建期由 scripts/verify-kernel-capabilities.sh 自动比对，缺失或期望值不符即构建失败。
-# 取值依据：Ubuntu 26.04 (resolute) linux 7.0.0-14.14 源码包 debian.master/config/annotations。
+# 取值依据：Ubuntu 26.04 (resolute) 官方 linux-image-generic 对应源码包的
+#           debian.master/config/annotations。本清单不固化具体内核版本号（上游点发布会推进
+#           版本）；实际安装版本以构建产物 build-report.txt 的 kernel_version 字段与
+#           package-manifest.txt 中的 linux-image-<ver> 为准，保证可追溯。
 # 允许跨域重复同一符号（不同能力域的共同前提），但 (domain, symbol) 组合不得重复。
 
 # domain	symbol	expect	module	capability	owner

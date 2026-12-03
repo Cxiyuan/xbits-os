@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 构建 Xbits OS Base 基础 ISO（Ubuntu 26.04 resolute / amd64 / UEFI only / casper live）。
 #
-# 流程：debootstrap -> 安装保留清单 -> 移除禁止清单 -> 屏蔽服务 -> 生成 initramfs
-#       -> 校验内核能力 -> squashfs -> GRUB EFI + xorriso -> 校验 ISO。
+# 流程：debootstrap -> 安装保留清单 -> 移除禁止清单 -> 应用内核模块策略
+#       -> 屏蔽服务 -> 生成 initramfs -> 校验内核能力 -> squashfs -> GRUB EFI
+#       -> xorriso -> 校验 ISO。
 #
 # 仅允许在 CI（GitHub Actions）中由 root 执行；本地禁止运行构建命令。
 set -Eeuo pipefail
@@ -246,6 +247,20 @@ if (( ${#VIOLATIONS[@]} > 0 )); then
 fi
 log "禁止清单校验通过: ${#REMOVE_PKGS[@]} 项均不存在"
 
+KERNEL_CONFIG=$(find "$ROOTFS/boot" -maxdepth 1 -type f -name 'config-*' | sort -V | tail -n 1)
+[[ -n $KERNEL_CONFIG ]] || die "rootfs 内缺少内核配置 /boot/config-*"
+KERNEL_VERSION=${KERNEL_CONFIG##*/config-}
+KERNEL_IMAGE="$ROOTFS/boot/vmlinuz-$KERNEL_VERSION"
+INITRD_IMAGE="$ROOTFS/boot/initrd.img-$KERNEL_VERSION"
+[[ -f $KERNEL_IMAGE ]] || die "缺少内核镜像: $KERNEL_IMAGE"
+log "内核版本: $KERNEL_VERSION"
+
+# 模块裁除必须早于 initramfs 生成，避免被裁掉的模块进入 initramfs。
+log "应用内核模块策略"
+bash "$SCRIPT_DIR/apply-kernel-module-policy.sh" \
+  --root "$ROOTFS" --list "$CONFIG_DIR/kernel-modules.txt" \
+  > "$OUT_DIR/kernel-modules-report.txt"
+
 printf '%s\n' "$ISO_HOSTNAME" > "$ROOTFS/etc/hostname"
 cat > "$ROOTFS/etc/hosts" <<EOF
 127.0.0.1	localhost
@@ -283,14 +298,7 @@ rm -f "$ROOTFS/usr/sbin/policy-rc.d"
 log "生成 initramfs"
 chroot "$ROOTFS" /usr/sbin/update-initramfs -u -k all
 
-KERNEL_CONFIG=$(find "$ROOTFS/boot" -maxdepth 1 -type f -name 'config-*' | sort -V | tail -n 1)
-[[ -n $KERNEL_CONFIG ]] || die "rootfs 内缺少内核配置 /boot/config-*"
-KERNEL_VERSION=${KERNEL_CONFIG##*/config-}
-KERNEL_IMAGE="$ROOTFS/boot/vmlinuz-$KERNEL_VERSION"
-INITRD_IMAGE="$ROOTFS/boot/initrd.img-$KERNEL_VERSION"
-[[ -f $KERNEL_IMAGE ]] || die "缺少内核镜像: $KERNEL_IMAGE"
 [[ -f $INITRD_IMAGE ]] || die "缺少 initramfs: $INITRD_IMAGE"
-log "内核版本: $KERNEL_VERSION"
 
 lsinitramfs "$INITRD_IMAGE" > "$WORK_DIR/initramfs.list"
 if ! grep -q 'scripts/casper' "$WORK_DIR/initramfs.list"; then
@@ -315,7 +323,7 @@ printf '%s\n' '# 网络配置在 TASK-13 安全基线中落地（netplan/DHCP）
 
 cleanup
 
-mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk" "$ISOROOT/EFI/BOOT"
+mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk"
 cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
 cp -a "$INITRD_IMAGE" "$ISOROOT/casper/initrd"
 ROOTFS_BYTES=$(du -sx --block-size=1 "$ROOTFS" | cut -f1)
@@ -372,9 +380,9 @@ dd if=/dev/zero of="$WORK_DIR/efi.img" bs=1M count=16 status=none
 mkfs.vfat -F 16 -n XBITS_EFI "$WORK_DIR/efi.img"
 mmd -i "$WORK_DIR/efi.img" ::/EFI ::/EFI/BOOT
 mcopy -i "$WORK_DIR/efi.img" "$WORK_DIR/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+# UEFI 由 El Torito 引导项指向该 FAT ESP 镜像；ISO9660 根目录不再额外放一份
+# BOOTX64.EFI（校验对象是 efi.img 的内容，见 verify-iso.sh）。
 cp "$WORK_DIR/efi.img" "$ISOROOT/boot/efi.img"
-# 同时在 ISO 文件系统根提供 EFI 引导程序（便于校验及从展开的介质目录引导）。
-cp "$WORK_DIR/BOOTX64.EFI" "$ISOROOT/EFI/BOOT/BOOTX64.EFI"
 
 log "生成 ISO"
 xorriso -as mkisofs \
