@@ -74,6 +74,17 @@ fi
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# 统一解析：剥离行内 `#` 注释与首尾空白，输出 "kind<TAB>value"。
+# 清单允许行内注释（人读理由），解析必须与其它清单保持一致。
+parse_list() {
+  awk '{
+    sub(/#.*/, "");
+    gsub(/\r/, "");
+    gsub(/^[ \t]+|[ \t]+$/, "");
+    if (length($0) > 0) print
+  }' "$LIST_FILE"
+}
+
 # 取出目标层的 dpkg status 与文件路径视图（两种模式统一为文本，后续检查同构）。
 if [[ -n $ROOT_DIR ]]; then
   STATUS_FILE="$ROOT_DIR/var/lib/dpkg/status"
@@ -81,13 +92,12 @@ if [[ -n $ROOT_DIR ]]; then
   PATHS_FILE="$TMP_DIR/paths.txt"
   # 只需覆盖清单里出现的路径前缀，直接按清单探测，避免全盘遍历（rootfs 可能很大）。
   : > "$PATHS_FILE"
-  while IFS= read -r line || [[ -n $line ]]; do
-    [[ -z $line || ${line:0:1} == "#" ]] && continue
+  while IFS= read -r line; do
     read -r kind value _rest <<< "$line"
     if [[ $kind == "path" && -e "$ROOT_DIR$value" ]]; then
       printf '%s\n' "$value" >> "$PATHS_FILE"
     fi
-  done < "$LIST_FILE"
+  done < <(parse_list)
   SOURCE_LABEL="rootfs:$ROOT_DIR"
 else
   unsquashfs -cat "$SQUASHFS" var/lib/dpkg/status > "$TMP_DIR/status" \
@@ -108,8 +118,7 @@ awk '
 failures=0
 checked=0
 
-while IFS= read -r line || [[ -n $line ]]; do
-  [[ -z $line || ${line:0:1} == "#" ]] && continue
+while IFS= read -r line; do
   read -r kind value extra <<< "$line"
   [[ -n ${value:-} ]] || die "禁用清单行字段不足: $line"
   [[ -z ${extra:-} ]] || die "禁用清单行字段过多: $line"

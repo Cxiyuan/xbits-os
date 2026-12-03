@@ -551,7 +551,10 @@ check_installer_layer() {
     local kind value extra fcount=0
     local has_snapd_pkg=0
     while IFS= read -r line || [[ -n $line ]]; do
-      [[ -z $line || ${line:0:1} == "#" ]] && continue
+      # 与其他清单一致：行内 `#` 之后为人读注释，解析前剥离。
+      line=${line%%#*}
+      line=${line%"${line##*[![:space:]]}"}
+      [[ -z $line || $line == [[:space:]]* ]] && continue
       read -r kind value extra <<< "$line"
       if [[ -n ${extra:-} ]]; then
         fail "target-forbidden: 字段过多 '$line'"
