@@ -132,9 +132,15 @@ log "提取 ISO 内关键产物"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/vmlinuz "$TMP_DIR/vmlinuz"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/initrd "$TMP_DIR/initrd"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/filesystem.squashfs "$TMP_DIR/filesystem.squashfs"
+xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/filesystem.installer.squashfs \
+  "$TMP_DIR/filesystem.installer.squashfs" \
+  || die "ISO 缺少 /casper/filesystem.installer.squashfs（live/安装器层）"
+xorriso -osirrox on -indev "$ISO_PATH" -extract /autoinstall.yaml "$TMP_DIR/autoinstall.yaml"
+xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/install-sources.yaml "$TMP_DIR/install-sources.yaml"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /.disk/info "$TMP_DIR/disk-info"
 
-for artifact in vmlinuz initrd filesystem.squashfs disk-info; do
+for artifact in vmlinuz initrd filesystem.squashfs filesystem.installer.squashfs \
+  autoinstall.yaml install-sources.yaml disk-info; do
   [[ -s "$TMP_DIR/$artifact" ]] || die "ISO 缺少或内容为空: $artifact"
 done
 
@@ -173,6 +179,44 @@ if ! grep -q 'scripts/casper' "$TMP_DIR/initramfs.list"; then
   die "initramfs 未包含 casper 脚本，live 启动会失败"
 fi
 printf 'initramfs: casper 脚本存在\n'
+
+log "校验分层：目标系统层不得含 snapd，live/安装器层必须含安装器组件"
+# FP-01 只约束安装后目标系统（spec 0.3）：目标层 filesystem.squashfs 是安装源，
+# 必须不含 snapd；live 层 filesystem.installer.squashfs 允许携带 snapd/subiquity。
+unsquashfs -cat "$TMP_DIR/filesystem.squashfs" var/lib/dpkg/status \
+  > "$TMP_DIR/target-dpkg-status" || die "目标系统层缺少 var/lib/dpkg/status"
+if grep -qx 'Package: snapd' "$TMP_DIR/target-dpkg-status"; then
+  die "目标系统层包含 snapd，违反 FP-01（安装后目标系统不得存在 snapd）"
+fi
+if grep -qE '/usr/lib/snapd/|/usr/bin/snap$|/var/lib/snapd/' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层存在 snapd 相关路径，违反 FP-01"
+fi
+printf '目标系统层: 无 snapd（dpkg 状态与文件路径均未命中）\n'
+
+unsquashfs -ll "$TMP_DIR/filesystem.installer.squashfs" > "$TMP_DIR/installer.list" \
+  || die "安装器层 squashfs 元数据不可读"
+unsquashfs -cat "$TMP_DIR/filesystem.installer.squashfs" var/lib/dpkg/status \
+  > "$TMP_DIR/installer-dpkg-status" || die "安装器层缺少 var/lib/dpkg/status"
+if ! grep -qx 'Package: snapd' "$TMP_DIR/installer-dpkg-status"; then
+  die "安装器层缺少 snapd，Subiquity 无法运行"
+fi
+SNAP_COUNT=$(awk '/\/var\/lib\/xbits-installer\/snaps\/[a-z0-9-]+_[0-9]+\.snap$/ { n++ } END { print n + 0 }' \
+  "$TMP_DIR/installer.list")
+if (( SNAP_COUNT < 3 )); then
+  die "安装器层暂存 snap 数量不足（$SNAP_COUNT），至少需要 core24/snapd/subiquity"
+fi
+if ! grep -qE '/usr/lib/snapd/snapd$' "$TMP_DIR/installer.list"; then
+  die "安装器层缺少 snapd 守护进程 /usr/lib/snapd/snapd"
+fi
+printf '安装器层: snapd 存在，暂存 snap %s 个\n' "$SNAP_COUNT"
+
+if ! grep -q 'filesystem.squashfs' "$TMP_DIR/install-sources.yaml"; then
+  die "install-sources.yaml 未指向 filesystem.squashfs（目标系统层）"
+fi
+if grep -q 'filesystem.installer.squashfs' "$TMP_DIR/install-sources.yaml"; then
+  die "install-sources.yaml 指向了安装器层，会把 snapd 装进目标系统"
+fi
+printf '安装源: install-sources.yaml 指向目标系统层（不含安装器层）\n'
 
 log "对 ISO 内内核配置复验能力基线"
 # 本阶段只复验符号：模块文件存在性已在 rootfs 阶段（verify-kernel-capabilities.sh --root）

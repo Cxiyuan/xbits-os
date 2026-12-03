@@ -1,0 +1,23 @@
+# live/安装器层暂存的 snap 组件清单（FP-08 / TASK-09，机器可读）
+#
+# 格式：每行 6 个制表符（TAB）分隔字段，行内 `#` 之后为注释（人读，不参与解析）。
+#   name  id  revision  size  sha3-384  download-url
+#     name         snap 名
+#     id           snap-id（store 标识）
+#     revision     固定修订号（必须钉死，禁止 floating）
+#     size         字节数，下载后校验
+#     sha3-384     snap 摘要，下载后校验（openssl dgst -sha3-384）
+#     download-url store 下载地址
+# 语义：这些 snap 只暂存进 live/安装器层（/var/lib/xbits-installer/snaps），
+#       用于下一阶段把 Subiquity 安装器接上；本轮不启动安装器、不做安装验证。
+#       目标系统不包含任何 snap 生态组件（FP-01）。
+# 消费方：scripts/build-installer-layer.sh（下载、校验、暂存、输出清单）；
+#         scripts/check-config.sh（字段、必需项、摘要格式校验）。
+# 责任人：dev-agent。升级修订号需重新核对 sha3-384 并评审。
+#
+# 依据：Ubuntu 26.04 live-server 官方 manifest 为 snap:subiquity + snap:core24 + snap:snapd；
+#       curtin/probert 由 subiquity snap 自身携带（上游 snapcraft.yaml 中的 app），
+#       不需要额外 deb 包。
+core24	dwTAh7MZZ01zyriOZErqd1JynQLiOGvM	2307	70086656	d8893f59d97c1cb98abcc7204572f542c730cea5de24da61081652e51ad2213a1243bb1148d2bb0b88361fc441c19ab0	https://api.snapcraft.io/api/v1/snaps/download/dwTAh7MZZ01zyriOZErqd1JynQLiOGvM_2307.snap
+snapd	PMrrV4ml8uWuEUDBT8dSGnKUYbevVhc4	28332	34091008	b3ac2e1fb81f71f7d3c2efeba6680c139c3d863454ef64efdc5f88c5c5666abc82349d393606cdba17f6187521e03df4	https://api.snapcraft.io/api/v1/snaps/download/PMrrV4ml8uWuEUDBT8dSGnKUYbevVhc4_28332.snap
+subiquity	ba2aj8guta0zSRlT3QM5aJNAUXPlBtf9	7403	22769664	daa9f6a437a6a5e5ba896a1039660823105f5dda55d41c26627d6f82de599df1b8ea715df3371a77f7daa4e33f25c870	https://api.snapcraft.io/api/v1/snaps/download/ba2aj8guta0zSRlT3QM5aJNAUXPlBtf9_7403.snap

@@ -374,6 +374,122 @@ check_kernel_modules() {
   info "kernel-modules: keep $keep_count 个，remove $remove_count 个"
 }
 
+check_installer_layer() {
+  local snap_list="$CONFIG_DIR/installer-snaps.txt"
+  local pkg_list="$CONFIG_DIR/installer-packages.txt"
+  local autoinstall="$CONFIG_DIR/autoinstall.yaml"
+  local layerfs cmdline base_pkgs=() inst_pkgs=() pkg overlap
+  local line line_no=0 field_count name id revision size sha3 url extra
+  local -A snap_names=()
+
+  # --- profile：分层引导参数必须与层文件名一致 ---
+  layerfs=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH) || return 0
+  cmdline=$(profile_get "$PROFILE_FILE" ISO_KERNEL_CMDLINE) || return 0
+  if [[ $layerfs != "filesystem.installer.squashfs" ]]; then
+    fail "installer-layer: ISO_LAYERFS_PATH 必须为 filesystem.installer.squashfs（当前 '$layerfs'）"
+  fi
+  # casper 按点号回溯父层：<base>.<suffix>.squashfs 的父层是 <base>.squashfs。
+  if [[ $layerfs != filesystem.*.squashfs ]]; then
+    fail "installer-layer: 层名 '$layerfs' 不满足 casper 多层命名（filesystem.<suffix>.squashfs）"
+  fi
+  if [[ $cmdline != *"layerfs-path=$layerfs"* ]]; then
+    fail "installer-layer: ISO_KERNEL_CMDLINE 未包含 layerfs-path=$layerfs"
+  fi
+
+  # --- 安装器 deb 包清单 ---
+  validate_tokens "$pkg_list" "installer-packages"
+  mapfile -t inst_pkgs < <(list_tokens "$pkg_list")
+  mapfile -t base_pkgs < <(list_tokens "$CONFIG_DIR/base-packages.txt")
+  overlap=$(comm -12 <(printf '%s\n' "${inst_pkgs[@]}" | sort -u) <(printf '%s\n' "${base_pkgs[@]}" | sort -u))
+  if [[ -n $overlap ]]; then
+    fail "installer-packages 与 base-packages 存在交集（分层不干净）: $(printf '%s' "$overlap" | tr '\n' ' ')"
+  fi
+  local has_snapd=0
+  for pkg in "${inst_pkgs[@]}"; do
+    if [[ $pkg == "snapd" ]]; then
+      has_snapd=1
+    fi
+  done
+  if (( has_snapd == 0 )); then
+    fail "installer-packages 缺少 snapd（Subiquity 26.04 依赖 snapd 运行）"
+  fi
+  # 目标系统仍须禁止 snapd：两处口径同时成立才算分层正确。
+  if ! grep -qx 'snapd' <(list_tokens "$CONFIG_DIR/package-remove.txt"); then
+    fail "package-remove 缺少 snapd：目标系统必须禁止 snapd（FP-01）"
+  fi
+
+  # --- snap 清单：6 个 TAB 字段、固定修订、摘要校验 ---
+  if [[ ! -f $snap_list ]]; then
+    fail "installer-snaps: 文件不存在 $snap_list"
+    return 0
+  fi
+  while IFS= read -r line; do
+    line_no=$((line_no + 1))
+    [[ -z $line || ${line:0:1} == "#" ]] && continue
+    field_count=$(awk -F'\t' '{ print NF }' <<< "$line")
+    if [[ $field_count -ne 6 ]]; then
+      fail "installer-snaps:$line_no 列数为 $field_count，应为 6（TAB 分隔：name id revision size sha3-384 url）"
+      continue
+    fi
+    IFS=$'\t' read -r name id revision size sha3 url extra <<< "$line"
+    if [[ -n ${extra:-} ]]; then
+      fail "installer-snaps:$line_no 存在多余字段"
+      continue
+    fi
+    if [[ -z $name || -z $id || -z $revision || -z $size || -z $sha3 || -z $url ]]; then
+      fail "installer-snaps:$line_no 字段为空（name/id/revision/size/sha3-384/url 均必填）"
+      continue
+    fi
+    if [[ ! $name =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+      fail "installer-snaps:$line_no 非法 snap 名 '$name'"
+    fi
+    if [[ ! $id =~ ^[A-Za-z0-9]{32}$ ]]; then
+      fail "installer-snaps:$line_no 非法 snap-id '$id'"
+    fi
+    if [[ ! $revision =~ ^[0-9]+$ ]]; then
+      fail "installer-snaps:$line_no 非法修订号 '$revision'（必须钉死）"
+    fi
+    if [[ ! $size =~ ^[0-9]+$ ]]; then
+      fail "installer-snaps:$line_no 非法大小 '$size'"
+    elif (( 10#$size <= 0 )); then
+      fail "installer-snaps:$line_no 大小必须大于 0（当前 '$size'）"
+    fi
+    if [[ ! $sha3 =~ ^[0-9a-f]{96}$ ]]; then
+      fail "installer-snaps:$line_no 非法 sha3-384 摘要（应为 96 位小写十六进制）"
+    fi
+    if [[ $url != https://api.snapcraft.io/api/v1/snaps/download/*.snap ]]; then
+      fail "installer-snaps:$line_no 非法下载地址 '$url'"
+    fi
+    if [[ -n ${snap_names[$name]:-} ]]; then
+      fail "installer-snaps:$line_no 重复 snap 名 '$name'"
+    fi
+    snap_names[$name]=1
+  done < "$snap_list"
+
+  for name in core24 snapd subiquity; do
+    if [[ -z ${snap_names[$name]:-} ]]; then
+      fail "installer-snaps 缺少必需组件: $name"
+    fi
+  done
+  info "installer-snaps: ${#snap_names[@]} 个组件（core24/snapd/subiquity 齐全）"
+
+  # --- autoinstall：版本、交互式账号、禁止固化口令 ---
+  if [[ ! -f $autoinstall ]]; then
+    fail "autoinstall: 文件不存在 $autoinstall"
+  else
+    if ! grep -qE '^[[:space:]]*version:[[:space:]]*1[[:space:]]*$' "$autoinstall"; then
+      fail "autoinstall: 缺少 version: 1"
+    fi
+    if ! grep -qE '^[[:space:]]*-[[:space:]]*identity[[:space:]]*$' "$autoinstall"; then
+      fail "autoinstall: 必须用 interactive-sections 让操作员设置管理账号（禁止预置账号）"
+    fi
+    if grep -qE '^[[:space:]]*password:' "$autoinstall"; then
+      fail "autoinstall: 检测到 password 字段，禁止在镜像中固化口令（FP-12）"
+    fi
+  fi
+  info "autoinstall: version 1，identity 交互式，无固化口令"
+}
+
 check_scripts() {
   local script hit pattern rc scan_tmp scan_file
   local -a scan_files=()
@@ -430,6 +546,7 @@ check_service_list
 check_kernel_capabilities
 check_kernel_modules
 check_listen_ports
+check_installer_layer
 check_scripts
 
 if (( FAILURES > 0 )); then

@@ -106,7 +106,8 @@ jobs:
             file \
             wget \
             ca-certificates \
-            curl
+            curl \
+            openssl
 
       - name: 安装目标发行版 debootstrap 与密钥环
         # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
@@ -145,6 +146,14 @@ jobs:
               echo "## OS Base 构建结果"
               echo '```'
               cat out/iso-size.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/installer-layer-report.txt ]; then
+            {
+              echo "## live/安装器层"
+              echo '```'
+              cat out/installer-layer-report.txt
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi

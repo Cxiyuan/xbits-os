@@ -22,16 +22,39 @@ build/
 │   ├── listen-ports.txt             默认监听端口与入站放行清单（除 SSH 外无放行）
 │   ├── kernel-modules.txt           内核模块保留/裁除清单（模块级决策，构建期执行）
 │   ├── kernel-capabilities.tsv      内核能力保留基线（符号级，禁止裁剪）
-│   └── kernel-capabilities.md       能力域映射、验证方法与责任人
+│   ├── kernel-capabilities.md       能力域映射、验证方法与责任人
+│   ├── installer-packages.txt       live/安装器层专用 deb 包（仅进 live 层）
+│   ├── installer-snaps.txt          live/安装器层暂存的 snap（钉死修订号与摘要）
+│   └── autoinstall.yaml             Subiquity autoinstall 配置（人工触发安装）
 └── scripts/
-    ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> squashfs -> UEFI ISO -> 校验
+    ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> 分层 squashfs -> UEFI ISO -> 校验
+    ├── build-installer-layer.sh     构建 live/安装器增量层（overlayfs，目标系统不被修改）
     ├── check-upstream-release.sh    上游 26.04 归档可用性前置检查
     ├── check-config.sh              清单/脚本/工作流静态校验（CI 第一道门禁）
     ├── apply-kernel-module-policy.sh 按清单裁除模块并断言保留项存在
     ├── verify-kernel-capabilities.sh 内核配置符号 + 模块文件校验
-    ├── verify-iso.sh                ISO 体积、El Torito 引导镜像内容、squashfs、initramfs 校验
+    ├── verify-iso.sh                ISO 体积、引导结构、squashfs、分层约束校验
     └── apply-service-policy.sh      systemd 单元 mask 与断言
 ```
+
+## 分层设计（live/安装器环境 vs 安装后目标系统）
+
+PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只适用于**安装后目标系统**；
+live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属明确豁免，但**目标系统必须无 snapd**。
+
+| 层 | ISO 内文件 | 内容 | 约束 |
+|---|---|---|---|
+| 目标系统层 | `casper/filesystem.squashfs` | 裁剪后的最小系统，也是安装源 | FP-01 全约束：无 snapd、无桌面、端口仅 22 |
+| 安装器增量层 | `casper/filesystem.installer.squashfs` | snapd + core24/snapd/subiquity snap（暂存） | 仅 live 层；不得进入目标系统 |
+
+- 构建方式：`build-installer-layer.sh` 以目标 rootfs 作 overlayfs **只读 lowerdir**，安装器包只写入
+  upperdir，再单独打包为 `filesystem.installer.squashfs`；目标 rootfs 构建前后不变。
+- 引导方式：casper `layerfs-path=filesystem.installer.squashfs`，按点号回溯父层
+  `filesystem.squashfs`，两层叠加为 live 环境。
+- 安装源：`casper/install-sources.yaml` 只指向 `filesystem.squashfs`（目标层），安装后目标系统不含 snapd。
+- 构建期断言（`verify-iso.sh`）：目标层 dpkg 状态与文件路径均不得命中 snapd；安装器层必须含
+  snapd 与至少 3 个暂存 snap；`install-sources.yaml` 不得指向安装器层。
+- 如实测 ISO > 1.5 GiB：停止上报，不放宽指标、不删能力。
 
 需求与验收文档位于仓库根目录 `design/`（仅本地保留，不入库）；测试用例位于 `test/`（测试 Agent 独占）。
 
@@ -63,15 +86,17 @@ build/
 | `kernel-modules-report.txt` | 内核模块 keep/remove 执行结果（存在/裁除/失败） |
 | `kernel-capabilities-report.txt` | 内核能力基线逐项比对（FP-13 证据） |
 | `service-policy-report.txt` | systemd 单元 mask 状态 |
-| `iso-verification.txt` | ISO 体积/El Torito 引导镜像内容/squashfs/initramfs 校验 |
+| `iso-verification.txt` | ISO 体积/引导结构/squashfs/分层约束校验 |
+| `installer-layer-report.txt` | live/安装器层构成（snapd 版本、暂存 snap 清单、层体积） |
 | `build-iso.log` | 构建主日志（完整 build-iso.sh 输出） |
-| `iso-size.txt`、`build-report.txt` | 体积与构建记录 |
+| `iso-size.txt`、`build-report.txt` | 体积（含目标层/安装器层分项）与构建记录 |
 
 ## 当前镜像形态与边界
 
 - UEFI only（取消老 BIOS/CSM）；无 Secure Boot、无磁盘加密（用户决策）。
 - casper live 根文件系统（squashfs + zstd），内核为官方 `linux-image-generic`（D-01=a3）。
-- **不含安装器**：交互式安装流程属 FP-08/TASK-09，Phase 2 实现；本阶段 ISO 用于验证构建链与能力基线。
+- **安装器处于最小验证阶段**：live 层已携带 snapd + core24/subiquity snap，ISO 内含 autoinstall 与
+  install-sources 配置；本轮**不启动安装器、不做安装验证**（FP-08/FP-18/FP-19 后续阶段）。
 - 网络配置（netplan/DHCP）、SSH、AppArmor、审计属 FP-12/TASK-13；`base-packages.txt` 末尾记录了待引入项。
 - 开机时间（FP-04）与空载内存（FP-05）需要在 R1/V1 上实测，Phase 2 由 CI 之外的基准机验收。
 
@@ -88,7 +113,7 @@ build/
 
 | 事项 | 影响 | 说明 |
 |---|---|---|
-| 交互式安装器与安装文档 | FP-08 | 安装流程未定（subiquity 或自研），Phase 2 决策后实现 |
+| 安装器启动与安装验证 | FP-08/FP-18/FP-19 | 已分层携带 snapd + core24/subiquity snap 与 autoinstall 配置；本轮不启动安装器、不做 QEMU 安装与首次登录（后续阶段） |
 | 真实引导验证（QEMU/物理机） | FP-02/FP-08 | 本期 CI 只做构建期校验与介质结构完整性校验（El Torito 目录 + efi.img 内 EFI/BOOT/BOOTX64.EFI 的 FAT/PE32+ 校验），不做实际启动；启动验证在 Phase 2 加入 |
 | 补丁来源（官方归档/ESM） | FP-09 | 当前构建期使用官方归档 + 安全源，长期源待产品确认 |
 | 硬件型号与 XDP 原生网卡 | FP-11/FP-14 | 决定固件子包裁剪与验证机型 |
