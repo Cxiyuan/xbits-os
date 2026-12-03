@@ -179,3 +179,139 @@ jobs:
           if-no-files-found: warn
           compression-level: 0
           retention-days: 14
+
+  qemu-smoke:
+    name: QEMU UEFI 引导冒烟（FP-18）
+    needs: build-iso
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 QEMU 与 OVMF
+        # 托管 runner 通常无 /dev/kvm；脚本会自动降级 -accel tcg 并在报告里标注。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-utils \
+            ovmf \
+            dosfstools \
+            mtools
+          test -f /usr/share/OVMF/OVMF_CODE_4M.fd
+          if [ -e /dev/kvm ]; then echo "KVM 可用"; else echo "无 /dev/kvm，将用 TCG 降级"; fi
+
+      - name: 下载 ISO 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: os-base-iso-${{ github.sha }}
+          path: out
+
+      - name: QEMU UEFI 引导冒烟
+        run: |
+          set -o pipefail
+          mkdir -p out/qemu-smoke
+          iso=$(ls out/*.iso | head -1)
+          echo "ISO: $iso"
+          sudo bash build/scripts/qemu-boot-smoke.sh \
+            --iso "$iso" --out-dir out/qemu-smoke --timeout 1800 2>&1 \
+            | tee out/qemu-smoke/boot-smoke.log
+
+      - name: 归档串口日志与报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-smoke-${{ github.sha }}
+          path: |
+            out/qemu-smoke/serial.log
+            out/qemu-smoke/qemu-boot-smoke.txt
+            out/qemu-smoke/boot-smoke.log
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+      - name: 汇总冒烟结果
+        if: always()
+        run: |
+          if [ -f out/qemu-smoke/qemu-boot-smoke.txt ]; then
+            {
+              echo "## QEMU 引导冒烟"
+              echo '```'
+              cat out/qemu-smoke/qemu-boot-smoke.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  qemu-install-login:
+    name: QEMU 安装与首次登录（FP-19）
+    needs: build-iso
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 QEMU、OVMF 与 sshpass
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            qemu-utils \
+            ovmf \
+            dosfstools \
+            mtools \
+            openssl \
+            sshpass
+          test -f /usr/share/OVMF/OVMF_CODE_4M.fd
+
+      - name: 下载 ISO 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: os-base-iso-${{ github.sha }}
+          path: out
+
+      - name: QEMU 安装 + 首次登录验证
+        run: |
+          set -o pipefail
+          mkdir -p out/qemu-install
+          iso=$(ls out/*.iso | head -1)
+          echo "ISO: $iso"
+          sudo bash build/scripts/qemu-install-login.sh \
+            --iso "$iso" --out-dir out/qemu-install --timeout 3600 2>&1 \
+            | tee out/qemu-install/install-login.log
+
+      - name: 归档安装与登录证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-install-login-${{ github.sha }}
+          path: |
+            out/qemu-install/install-serial.log
+            out/qemu-install/login-serial.log
+            out/qemu-install/login-evidence.txt
+            out/qemu-install/qemu-install-login.txt
+            out/qemu-install/install-login.log
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+      - name: 汇总安装与登录结果
+        if: always()
+        run: |
+          if [ -f out/qemu-install/qemu-install-login.txt ]; then
+            {
+              echo "## QEMU 安装与首次登录"
+              echo '```'
+              cat out/qemu-install/qemu-install-login.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/qemu-install/login-evidence.txt ]; then
+            {
+              echo "### 目标系统证据"
+              echo '```'
+              cat out/qemu-install/login-evidence.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

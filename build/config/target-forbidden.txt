@@ -1,0 +1,59 @@
+# 目标系统禁用组件清单（FP-01 分层口径，机器可读）
+#
+# 作用域（PM 裁定，design/feature-spec-os-base.md 0.3）：
+#   本清单只约束【安装后目标系统】（casper/filesystem.squashfs 承载的目标 rootfs）。
+#   live/安装器层（filesystem.installer.squashfs）为运行 Subiquity 允许携带 snapd
+#   与 snap 生态，属明确豁免；豁免不得外溢到目标系统。
+#
+# 为什么单独一份：构建期（目标 rootfs）与产物期（ISO 内目标 squashfs）必须用
+# 同一份清单校验，否则两处各写一套路径/包名必然漂移、漏检（AUD-5）。
+#
+# 格式：每行 2 个字段，空白分隔；行内 `#` 之后为注释（人读，不参与解析）。
+#   <kind> <value>
+#     pkg     Debian 包名：目标层 dpkg 状态不得出现该包（含 config-files 残留）
+#     path    绝对路径：目标层不得存在该路径（按路径前缀匹配，覆盖目录内容）
+# 消费方：scripts/build-iso.sh（目标 rootfs 阶段）、scripts/verify-iso.sh（产物阶段）、
+#         scripts/check-config.sh（格式与必需项校验）。
+# 责任人：dev-agent。新增条目需说明理由；删除条目需评审。
+
+# --- snap 生态（底座目标系统不使用 snap，FP-01） ---
+pkg  snapd                     # snap 守护进程；live 层豁免，目标层禁止
+pkg  snap-confine              # snap 应用沙箱辅助二进制（部分版本独立成包）
+pkg  snapd-desktop-integration # 桌面集成组件，底座不使用
+path /snap                     # snap 挂载点（squashfs 挂载目录）
+path /var/snap                 # snap 应用数据目录
+path /var/lib/snapd            # snapd 状态与 seed 数据（含 seed/）
+path /etc/snap                 # snap 配置目录
+path /usr/lib/snapd            # snapd 内部二进制（含 snap-confine）
+path /usr/bin/snap             # snap CLI
+path /usr/bin/snapctl          # snap 控制工具
+path /lib/udev/snappy-app-dev  # snap 设备热插拔 udev 规则
+
+# --- 桌面与图形环境（底座无图形界面） ---
+pkg  ubuntu-desktop
+pkg  ubuntu-desktop-minimal
+pkg  gnome-shell
+pkg  gdm3
+pkg  lightdm
+pkg  xorg
+pkg  xserver-xorg
+
+# --- 开发/调试工具链（规格 2.2：业务程序预编译交付） ---
+pkg  build-essential
+pkg  gcc
+pkg  g++
+pkg  make
+pkg  clang
+pkg  llvm
+pkg  gdb
+pkg  linux-headers-generic
+
+# --- 未授权的网络服务 ---
+pkg  telnetd
+pkg  vsftpd
+pkg  apache2
+pkg  nginx
+pkg  samba
+pkg  postfix
+pkg  bind9
+pkg  isc-dhcp-server

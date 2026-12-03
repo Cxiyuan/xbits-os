@@ -25,10 +25,18 @@ build/
 │   ├── kernel-capabilities.md       能力域映射、验证方法与责任人
 │   ├── installer-packages.txt       live/安装器层专用 deb 包（仅进 live 层）
 │   ├── installer-snaps.txt          live/安装器层暂存的 snap（钉死修订号与摘要）
+│   ├── installer-bootstrap.sh       live 启动时离线安装 snap 并准备安装器（AUD-1）
+│   ├── xbits-installer-bootstrap.service  live 启动单元：离线安装 snap
+│   ├── xbits-subiquity.service      live 启动单元：在 ttyS0 运行 Subiquity
+│   ├── target-forbidden.txt         目标层禁用组件清单（构建期与产物期共用，AUD-5）
 │   └── autoinstall.yaml             Subiquity autoinstall 配置（人工触发安装）
 └── scripts/
     ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> 分层 squashfs -> UEFI ISO -> 校验
     ├── build-installer-layer.sh     构建 live/安装器增量层（overlayfs，目标系统不被修改）
+    ├── build-local-repo.sh          生成 ISO 内离线 apt 仓库并把目标源改为本地（AUD-2）
+    ├── verify-target-clean.sh       目标层禁用组件校验（构建期与产物期共用，AUD-5）
+    ├── qemu-boot-smoke.sh           QEMU UEFI 引导冒烟（FP-18，无 KVM 时 TCG 降级）
+    ├── qemu-install-login.sh        QEMU 安装 + 首次登录验证（FP-19）
     ├── check-upstream-release.sh    上游 26.04 归档可用性前置检查
     ├── check-config.sh              清单/脚本/工作流静态校验（CI 第一道门禁）
     ├── apply-kernel-module-policy.sh 按清单裁除模块并断言保留项存在
@@ -45,15 +53,25 @@ live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属
 | 层 | ISO 内文件 | 内容 | 约束 |
 |---|---|---|---|
 | 目标系统层 | `casper/filesystem.squashfs` | 裁剪后的最小系统，也是安装源 | FP-01 全约束：无 snapd、无桌面、端口仅 22 |
-| 安装器增量层 | `casper/filesystem.installer.squashfs` | snapd + core24/snapd/subiquity snap（暂存） | 仅 live 层；不得进入目标系统 |
+| 安装器增量层 | `casper/filesystem.installer.squashfs` | snapd、cloud-init、core24/snapd/subiquity snap、curtin 工具链 | 仅 live 层；不得进入目标系统 |
 
 - 构建方式：`build-installer-layer.sh` 以目标 rootfs 作 overlayfs **只读 lowerdir**，安装器包只写入
   upperdir，再单独打包为 `filesystem.installer.squashfs`；目标 rootfs 构建前后不变。
-- 引导方式：casper `layerfs-path=filesystem.installer.squashfs`，按点号回溯父层
+- 引导方式：casper `layerfs-path=<ISO_LAYERFS_PATH>`（profile 定义），按点号回溯父层
   `filesystem.squashfs`，两层叠加为 live 环境。
-- 安装源：`casper/install-sources.yaml` 只指向 `filesystem.squashfs`（目标层），安装后目标系统不含 snapd。
-- 构建期断言（`verify-iso.sh`）：目标层 dpkg 状态与文件路径均不得命中 snapd；安装器层必须含
-  snapd 与至少 3 个暂存 snap；`install-sources.yaml` 不得指向安装器层。
+- 安装器启动（AUD-1）：live 层内置 `xbits-installer-bootstrap.service`，启动时用
+  `snap install --dangerous` 离线安装 core24/snapd/subiquity（不访问 store），随后
+  `xbits-subiquity.service` 在 ttyS0 启动 Subiquity；串口日志可核验。
+- 安装源与离线（AUD-2）：`casper/install-sources.yaml` 只指向目标层；ISO 内生成
+  `dists/`+`pool/` 本地 apt 仓库，目标层 apt 源改写为仅 `file:///cdrom`（`cdrom.sources`），
+  不留公网源。目标层预置 `grub-efi-amd64(-signed)`、`shim-signed`、`efibootmgr` 等引导包，
+  使 curtin 不触发联网安装。
+- 校验（构建期 + 产物期共用同一份 `target-forbidden.txt`，AUD-5）：
+  - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；
+    并断言目标层无公网 apt 源、存在 `cdrom.sources`。
+  - 产物期：`verify-iso.sh` 对 ISO 内目标 squashfs 执行 `verify-target-clean.sh --squashfs`；
+    断言安装器层含 snapd + 3 个 snap + 启动单元；`install-sources.yaml` 不指向安装器层。
+- `filesystem.size` 与 `install-sources.yaml` 的 size 取打包后 `stat -c %s`（AUD-6）。
 - 如实测 ISO > 1.5 GiB：停止上报，不放宽指标、不删能力。
 
 需求与验收文档位于仓库根目录 `design/`（仅本地保留，不入库）；测试用例位于 `test/`（测试 Agent 独占）。

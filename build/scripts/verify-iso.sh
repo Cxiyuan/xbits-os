@@ -70,6 +70,7 @@ done
 UBUNTU_RELEASE=$(profile_get "$PROFILE_FILE" UBUNTU_RELEASE)
 ISO_MAX_BYTES=$(profile_get "$PROFILE_FILE" ISO_MAX_BYTES)
 SQUASHFS_COMP=$(profile_get "$PROFILE_FILE" SQUASHFS_COMP)
+ISO_LAYERFS_PATH=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH)
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -132,14 +133,14 @@ log "提取 ISO 内关键产物"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/vmlinuz "$TMP_DIR/vmlinuz"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/initrd "$TMP_DIR/initrd"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/filesystem.squashfs "$TMP_DIR/filesystem.squashfs"
-xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/filesystem.installer.squashfs \
-  "$TMP_DIR/filesystem.installer.squashfs" \
-  || die "ISO 缺少 /casper/filesystem.installer.squashfs（live/安装器层）"
+xorriso -osirrox on -indev "$ISO_PATH" -extract "/casper/$ISO_LAYERFS_PATH" \
+  "$TMP_DIR/installer-layer.squashfs" \
+  || die "ISO 缺少 /casper/$ISO_LAYERFS_PATH（live/安装器层）"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /autoinstall.yaml "$TMP_DIR/autoinstall.yaml"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/install-sources.yaml "$TMP_DIR/install-sources.yaml"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /.disk/info "$TMP_DIR/disk-info"
 
-for artifact in vmlinuz initrd filesystem.squashfs filesystem.installer.squashfs \
+for artifact in vmlinuz initrd filesystem.squashfs installer-layer.squashfs \
   autoinstall.yaml install-sources.yaml disk-info; do
   [[ -s "$TMP_DIR/$artifact" ]] || die "ISO 缺少或内容为空: $artifact"
 done
@@ -180,22 +181,16 @@ if ! grep -q 'scripts/casper' "$TMP_DIR/initramfs.list"; then
 fi
 printf 'initramfs: casper 脚本存在\n'
 
-log "校验分层：目标系统层不得含 snapd，live/安装器层必须含安装器组件"
-# FP-01 只约束安装后目标系统（spec 0.3）：目标层 filesystem.squashfs 是安装源，
-# 必须不含 snapd；live 层 filesystem.installer.squashfs 允许携带 snapd/subiquity。
-unsquashfs -cat "$TMP_DIR/filesystem.squashfs" var/lib/dpkg/status \
-  > "$TMP_DIR/target-dpkg-status" || die "目标系统层缺少 var/lib/dpkg/status"
-if grep -qx 'Package: snapd' "$TMP_DIR/target-dpkg-status"; then
-  die "目标系统层包含 snapd，违反 FP-01（安装后目标系统不得存在 snapd）"
-fi
-if grep -qE '/usr/lib/snapd/|/usr/bin/snap$|/var/lib/snapd/' "$TMP_DIR/squashfs.list"; then
-  die "目标系统层存在 snapd 相关路径，违反 FP-01"
-fi
-printf '目标系统层: 无 snapd（dpkg 状态与文件路径均未命中）\n'
+log "校验分层：目标系统层不得含禁用组件，live/安装器层必须含安装器组件"
+# FP-01 只约束安装后目标系统（spec 0.3）。目标层与构建期共用同一份
+# target-forbidden.txt（AUD-5），避免两处各写一套路径/包名而漂移漏检。
+bash "$SCRIPT_DIR/verify-target-clean.sh" \
+  --squashfs "$TMP_DIR/filesystem.squashfs" --list "$CONFIG_DIR/target-forbidden.txt"
+printf '目标系统层: 无 snapd/禁用组件（共用 target-forbidden.txt）\n'
 
-unsquashfs -ll "$TMP_DIR/filesystem.installer.squashfs" > "$TMP_DIR/installer.list" \
+unsquashfs -ll "$TMP_DIR/installer-layer.squashfs" > "$TMP_DIR/installer.list" \
   || die "安装器层 squashfs 元数据不可读"
-unsquashfs -cat "$TMP_DIR/filesystem.installer.squashfs" var/lib/dpkg/status \
+unsquashfs -cat "$TMP_DIR/installer-layer.squashfs" var/lib/dpkg/status \
   > "$TMP_DIR/installer-dpkg-status" || die "安装器层缺少 var/lib/dpkg/status"
 if ! grep -qx 'Package: snapd' "$TMP_DIR/installer-dpkg-status"; then
   die "安装器层缺少 snapd，Subiquity 无法运行"
@@ -208,12 +203,23 @@ fi
 if ! grep -qE '/usr/lib/snapd/snapd$' "$TMP_DIR/installer.list"; then
   die "安装器层缺少 snapd 守护进程 /usr/lib/snapd/snapd"
 fi
-printf '安装器层: snapd 存在，暂存 snap %s 个\n' "$SNAP_COUNT"
+# AUD-1：安装器启动链必须随层交付，否则 live 环境不会真正启动 Subiquity。
+for unit in \
+  '/usr/lib/xbits/installer-bootstrap.sh' \
+  '/etc/systemd/system/xbits-installer-bootstrap.service' \
+  '/etc/systemd/system/xbits-subiquity.service' \
+  '/etc/systemd/system/multi-user.target.wants/xbits-installer-bootstrap.service' \
+  '/etc/systemd/system/multi-user.target.wants/xbits-subiquity.service'; do
+  if ! grep -qF "$unit" "$TMP_DIR/installer.list"; then
+    die "安装器层缺少启动链文件: $unit"
+  fi
+done
+printf '安装器层: snapd 存在，暂存 snap %s 个，启动单元齐全\n' "$SNAP_COUNT"
 
 if ! grep -q 'filesystem.squashfs' "$TMP_DIR/install-sources.yaml"; then
   die "install-sources.yaml 未指向 filesystem.squashfs（目标系统层）"
 fi
-if grep -q 'filesystem.installer.squashfs' "$TMP_DIR/install-sources.yaml"; then
+if grep -q "$ISO_LAYERFS_PATH" "$TMP_DIR/install-sources.yaml"; then
   die "install-sources.yaml 指向了安装器层，会把 snapd 装进目标系统"
 fi
 printf '安装源: install-sources.yaml 指向目标系统层（不含安装器层）\n'

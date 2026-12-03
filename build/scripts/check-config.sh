@@ -374,6 +374,21 @@ check_kernel_modules() {
   info "kernel-modules: keep $keep_count 个，remove $remove_count 个"
 }
 
+check_file_endings() {
+  local file last_byte bad=0
+  # AUD-8：清单/配置末行缺换行会让 `while read` 在 EOF 丢弃最后一条（已实际踩过）。
+  for file in "$CONFIG_DIR"/*.txt "$CONFIG_DIR"/*.tsv "$CONFIG_DIR"/*.conf "$CONFIG_DIR"/*.yaml; do
+    [[ -f $file ]] || continue
+    [[ -s $file ]] || { fail "文件为空: $file"; continue; }
+    last_byte=$(tail -c 1 "$file" | od -An -c | tr -d ' \n')
+    if [[ $last_byte != '\n' ]]; then
+      fail "文件未以换行结尾（会漏读最后一行）: $file"
+      bad=$((bad + 1))
+    fi
+  done
+  (( bad == 0 )) && info "文件结尾: 全部配置以换行结尾"
+}
+
 check_installer_layer() {
   local snap_list="$CONFIG_DIR/installer-snaps.txt"
   local pkg_list="$CONFIG_DIR/installer-packages.txt"
@@ -400,9 +415,19 @@ check_installer_layer() {
   validate_tokens "$pkg_list" "installer-packages"
   mapfile -t inst_pkgs < <(list_tokens "$pkg_list")
   mapfile -t base_pkgs < <(list_tokens "$CONFIG_DIR/base-packages.txt")
+  # 层间允许少量合法重叠（如 efibootmgr/grub2-common 两层都要用），但真正的红线是：
+  # snap 生态只能出现在 live 层，绝不能进目标层清单。
   overlap=$(comm -12 <(printf '%s\n' "${inst_pkgs[@]}" | sort -u) <(printf '%s\n' "${base_pkgs[@]}" | sort -u))
   if [[ -n $overlap ]]; then
-    fail "installer-packages 与 base-packages 存在交集（分层不干净）: $(printf '%s' "$overlap" | tr '\n' ' ')"
+    while IFS= read -r pkg; do
+      [[ -z $pkg ]] && continue
+      case $pkg in
+        snapd|snap-confine|snapd-desktop-integration)
+          fail "snap 生态包 '$pkg' 出现在 base-packages（目标层），违反 FP-01"
+          ;;
+      esac
+    done <<< "$overlap"
+    info "installer/base 交集: $(printf '%s' "$overlap" | tr '\n' ' ')（允许，snap 生态除外）"
   fi
   local has_snapd=0
   for pkg in "${inst_pkgs[@]}"; do
@@ -413,6 +438,14 @@ check_installer_layer() {
   if (( has_snapd == 0 )); then
     fail "installer-packages 缺少 snapd（Subiquity 26.04 依赖 snapd 运行）"
   fi
+  # 目标层不得出现 snap 生态包（无论是否在 package-remove 中）。
+  for pkg in "${base_pkgs[@]}"; do
+    case $pkg in
+      snapd|snap-confine|snapd-desktop-integration)
+        fail "base-packages 含 snap 生态包 '$pkg'，违反 FP-01（目标层禁止 snap）"
+        ;;
+    esac
+  done
   # 目标系统仍须禁止 snapd：两处口径同时成立才算分层正确。
   if ! grep -qx 'snapd' <(list_tokens "$CONFIG_DIR/package-remove.txt"); then
     fail "package-remove 缺少 snapd：目标系统必须禁止 snapd（FP-01）"
@@ -488,6 +521,71 @@ check_installer_layer() {
     fi
   fi
   info "autoinstall: version 1，identity 交互式，无固化口令"
+
+  # --- 安装器启动链（AUD-1）：脚本 + systemd 单元必须存在且被层构建脚本引用 ---
+  local bootstrap="$CONFIG_DIR/installer-bootstrap.sh"
+  local unit_boot="$CONFIG_DIR/xbits-installer-bootstrap.service"
+  local unit_sub="$CONFIG_DIR/xbits-subiquity.service"
+  for f in "$bootstrap" "$unit_boot" "$unit_sub"; do
+    if [[ ! -f $f ]]; then
+      fail "安装器启动链缺少文件: $f"
+    fi
+  done
+  if [[ -f $bootstrap ]] && [[ $(head -n 1 "$bootstrap") != "#!/bin/bash" ]]; then
+    # 启动脚本在 live 环境由 systemd 直接执行，用 /bin/bash shebang（不依赖 /usr/bin/env 布局）。
+    fail "installer-bootstrap.sh 首行必须为 #!/bin/bash（当前 '$(head -n 1 "$bootstrap")'）"
+  fi
+  if [[ -f $unit_boot ]] && ! grep -q 'ExecStart=/usr/lib/xbits/installer-bootstrap.sh' "$unit_boot"; then
+    fail "xbits-installer-bootstrap.service 未指向 /usr/lib/xbits/installer-bootstrap.sh"
+  fi
+  if [[ -f $unit_sub ]] && ! grep -q '/snap/bin/subiquity' "$unit_sub"; then
+    fail "xbits-subiquity.service 未启动 subiquity snap"
+  fi
+  info "安装器启动链: bootstrap 脚本 + 两个 systemd 单元齐全"
+
+  # --- 目标层禁用清单（AUD-5）：与产物期共用，必须覆盖 snap 生态 ---
+  local forbidden="$CONFIG_DIR/target-forbidden.txt"
+  if [[ ! -f $forbidden ]]; then
+    fail "target-forbidden: 文件不存在 $forbidden"
+  else
+    local kind value extra fcount=0
+    local has_snapd_pkg=0
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ -z $line || ${line:0:1} == "#" ]] && continue
+      read -r kind value extra <<< "$line"
+      if [[ -n ${extra:-} ]]; then
+        fail "target-forbidden: 字段过多 '$line'"
+        continue
+      fi
+      case $kind in
+        pkg)
+          [[ -n ${value:-} ]] || { fail "target-forbidden: pkg 行缺值"; continue; }
+          [[ $value == "snapd" ]] && has_snapd_pkg=1
+          ;;
+        path)
+          if [[ -z ${value:-} || ${value:0:1} != "/" ]]; then
+            fail "target-forbidden: path 行必须以 / 开头（当前 '$line'）"
+          fi
+          ;;
+        *)
+          fail "target-forbidden: 未知类型 '$kind'（应为 pkg|path）"
+          ;;
+      esac
+      fcount=$((fcount + 1))
+    done < "$forbidden"
+    if (( fcount == 0 )); then
+      fail "target-forbidden: 清单为空"
+    fi
+    if (( has_snapd_pkg == 0 )); then
+      fail "target-forbidden: 缺少 pkg snapd（FP-01 目标层禁止 snapd）"
+    fi
+    for p in /snap /var/lib/snapd /usr/lib/snapd; do
+      if ! grep -qE "^path[[:space:]]+${p}([[:space:]]|$)" "$forbidden"; then
+        fail "target-forbidden: 缺少路径 $p"
+      fi
+    done
+    info "target-forbidden: $fcount 项（含 snapd 包与 snap 路径）"
+  fi
 }
 
 check_scripts() {
@@ -546,6 +644,7 @@ check_service_list
 check_kernel_capabilities
 check_kernel_modules
 check_listen_ports
+check_file_endings
 check_installer_layer
 check_scripts
 
