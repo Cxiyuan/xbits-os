@@ -1,0 +1,30 @@
+# 需要屏蔽（mask）的 systemd 单元清单（FP-01 默认服务最小化，机器可读）
+#
+# 格式：每行一个单元名，行内 `#` 之后为理由（人读，不参与解析）。
+# 语义：若单元存在于 /usr/lib/systemd/system 或 /lib/systemd/system，则建立
+#       /etc/systemd/system/<unit> -> /dev/null 的屏蔽链接；构建结束时对存在的单元断言已屏蔽。
+#       单元不存在时在报告中记为 absent（该发行版未提供），不视为失败。
+# 消费方：scripts/apply-service-policy.sh、scripts/check-config.sh。
+# 责任人：dev-agent。
+
+# --- APT 后台任务（升级由 FP-09 人工/受控执行，不做后台自动下载） ---
+apt-daily.service
+apt-daily.timer
+apt-daily-upgrade.service
+apt-daily-upgrade.timer
+unattended-upgrades.service
+
+# --- 每日消息与索引维护（精简开机与磁盘写） ---
+motd-news.service
+motd-news.timer
+man-db.timer
+
+# --- e2scrub（无 LVM 场景不需要，避免开机扫描盘） ---
+e2scrub_all.timer
+
+# --- 若上游带入的 snap/遥测单元（清单已禁止对应软件包，此处为双保险） ---
+snapd.service
+snapd.socket
+snapd.seeded.service
+apport.service
+whoopsie.service
