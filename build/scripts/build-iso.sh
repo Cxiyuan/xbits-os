@@ -95,6 +95,7 @@ ISO_HOSTNAME=$(profile_get "$PROFILE_FILE" ISO_HOSTNAME)
 ISO_FILE_BASENAME=$(profile_get "$PROFILE_FILE" ISO_FILE_BASENAME)
 ISO_MAX_BYTES=$(profile_get "$PROFILE_FILE" ISO_MAX_BYTES)
 ISO_KERNEL_CMDLINE=$(profile_get "$PROFILE_FILE" ISO_KERNEL_CMDLINE)
+ISO_LAYERFS_PATH=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH)
 SQUASHFS_COMP=$(profile_get "$PROFILE_FILE" SQUASHFS_COMP)
 SQUASHFS_LEVEL=$(profile_get "$PROFILE_FILE" SQUASHFS_LEVEL)
 
@@ -331,43 +332,42 @@ bash "$SCRIPT_DIR/build-installer-layer.sh" \
   --work "$WORK_DIR/installer-layer" \
   --out-dir "$OUT_DIR" \
   --packages "$CONFIG_DIR/installer-packages.txt" \
-  --snaps "$CONFIG_DIR/installer-snaps.txt"
+  --snaps "$CONFIG_DIR/installer-snaps.txt" \
+  --layer-name "$ISO_LAYERFS_PATH" \
+  --config-dir "$CONFIG_DIR"
 
-INSTALLER_SQUASHFS="$OUT_DIR/filesystem.installer.squashfs"
+INSTALLER_SQUASHFS="$OUT_DIR/$ISO_LAYERFS_PATH"
 [[ -s $INSTALLER_SQUASHFS ]] || die "安装器层 squashfs 未生成: $INSTALLER_SQUASHFS"
 
-# 构建期断言（FP-01 分层口径）：安装器层构建完成后，目标 rootfs 仍不得含 snapd。
-# 安装器层以只读 lowerdir + upperdir 隔离，这条断言证明分层真的生效，而非靠后续清理掩盖。
-if grep -qx 'Package: snapd' "$ROOTFS/var/lib/dpkg/status"; then
-  die "目标系统 rootfs 含 snapd：安装器层污染了目标系统（分层失效）"
+# 构建期断言（FP-01 分层口径）：安装器层构建完成后，目标 rootfs 仍不得含 snapd
+# 及其它禁用组件。清单与产物期共用同一份 target-forbidden.txt（AUD-5）。
+bash "$SCRIPT_DIR/verify-target-clean.sh" --root "$ROOTFS" --list "$CONFIG_DIR/target-forbidden.txt"
+log "分层断言通过：目标系统 rootfs 无 snapd/禁用组件"
+
+# AUD-2：生成 ISO 内离线 apt 仓库，并把目标层 apt 源改为仅本地介质。
+# 这样 curtin/subiquity 在安装时的 apt-get update 不依赖外网（spec：安装过程无外网依赖）。
+log "生成 ISO 内离线 apt 仓库（目标层源改为仅本地介质）"
+bash "$SCRIPT_DIR/build-local-repo.sh" \
+  --root "$ROOTFS" \
+  --out-dir "$ISOROOT" \
+  --packages "grub-efi-amd64 grub-efi-amd64-signed shim-signed efibootmgr grub2-common linux-image-generic" \
+  > "$OUT_DIR/local-repo-report.txt"
+
+# 断言：目标层不得残留任何公网 apt 源（AUD-2）。
+if grep -rqsE 'https?://(archive|security)\.ubuntu\.com|https?://[a-z.]*ubuntu\.com/ubuntu' \
+  "$ROOTFS/etc/apt/sources.list" "$ROOTFS/etc/apt/sources.list.d/" 2>/dev/null; then
+  die "目标层残留公网 apt 源，违反离线安装口径"
 fi
-if [[ -d "$ROOTFS/usr/lib/snapd" || -e "$ROOTFS/usr/bin/snap" || -d "$ROOTFS/var/lib/snapd" ]]; then
-  die "目标系统 rootfs 存在 snapd 相关路径：安装器层污染了目标系统（分层失效）"
+if [[ ! -f "$ROOTFS/etc/apt/sources.list.d/cdrom.sources" ]]; then
+  die "目标层缺少 cdrom.sources（离线安装源）"
 fi
-log "分层断言通过：目标系统 rootfs 无 snapd"
+log "离线源断言通过：目标层仅本地介质源"
 
 mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk"
 cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
 cp -a "$INITRD_IMAGE" "$ISOROOT/casper/initrd"
-cp -a "$INSTALLER_SQUASHFS" "$ISOROOT/casper/filesystem.installer.squashfs"
+cp -a "$INSTALLER_SQUASHFS" "$ISOROOT/casper/$ISO_LAYERFS_PATH"
 cp -a "$CONFIG_DIR/autoinstall.yaml" "$ISOROOT/autoinstall.yaml"
-ROOTFS_BYTES=$(du -sx --block-size=1 "$ROOTFS" | cut -f1)
-printf '%s\n' "$ROOTFS_BYTES" > "$ISOROOT/casper/filesystem.size"
-# Subiquity 从 /cdrom/casper/install-sources.yaml 读取安装源（见 subiquity models/source.py）。
-# path 相对于 /cdrom/casper；squashfs 方案由 curtin 的 sanitize_source 映射为 fsimage。
-cat > "$ISOROOT/casper/install-sources.yaml" <<EOF
-# 由 build-iso.sh 生成：安装源为目标系统层，不含 snapd（FP-01 分层口径）。
-- variant: server
-  id: xbits-base
-  name:
-    en: "$ISO_PRODUCT"
-  description:
-    en: "Xbits OS Base $UBUNTU_RELEASE target system layer"
-  path: filesystem.squashfs
-  size: $ROOTFS_BYTES
-  type: squashfs
-  default: true
-EOF
 printf '%s (%s) %s\n' "$ISO_PRODUCT" "$(date -u +%Y-%m-%d)" "$UBUNTU_ARCH" > "$ISOROOT/.disk/info"
 
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
@@ -378,6 +378,26 @@ mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
   -wildcards \
   -e 'proc/*' 'sys/*' 'dev/*' 'tmp/*' 'run/*' \
   -no-progress
+
+# filesystem.size 与 install-sources.yaml 的 size 必须描述实际打出的 squashfs
+# （AUD-6：先打包再 stat，且用文件字节数，与上游 casper 语义一致）。
+TARGET_SQUASHFS_BYTES=$(stat -c %s "$ISOROOT/casper/filesystem.squashfs")
+printf '%s\n' "$TARGET_SQUASHFS_BYTES" > "$ISOROOT/casper/filesystem.size"
+# Subiquity 从 /cdrom/casper/install-sources.yaml 读取安装源（subiquity/models/source.py）。
+# path 相对于 /cdrom/casper；squashfs 方案由 curtin 的 sanitize_source 映射为 fsimage。
+cat > "$ISOROOT/casper/install-sources.yaml" <<EOF
+# 由 build-iso.sh 生成：安装源为目标系统层，不含 snapd（FP-01 分层口径）。
+- variant: server
+  id: xbits-base
+  name:
+    en: "$ISO_PRODUCT"
+  description:
+    en: "Xbits OS Base $UBUNTU_RELEASE target system layer"
+  path: filesystem.squashfs
+  size: $TARGET_SQUASHFS_BYTES
+  type: squashfs
+  default: true
+EOF
 
 GRUB_CFG="$WORK_DIR/grub.cfg"
 cat > "$GRUB_CFG" <<EOF

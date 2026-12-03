@@ -8,8 +8,8 @@
 #   - 因此目标系统 squashfs（由 lowerdir 打出）不含 snapd，FP-01 约束不被放宽。
 #
 # 用法：build-installer-layer.sh --root DIR --work DIR --out-dir DIR \
-#         --packages FILE --snaps FILE
-# 产物：<out-dir>/filesystem.installer.squashfs、<out-dir>/installer-layer-report.txt
+#         --packages FILE --snaps FILE --layer-name NAME
+# 产物：<out-dir>/<layer-name>、<out-dir>/installer-layer-report.txt
 # 仅允许在 CI 中由 root 执行；本地禁止运行。
 set -Eeuo pipefail
 
@@ -18,6 +18,8 @@ WORK_DIR=""
 OUT_DIR=""
 PACKAGES_FILE=""
 SNAPS_FILE=""
+LAYER_NAME=""
+CONFIG_DIR=""
 
 log() {
   printf '[installer-layer] %s\n' "$*" >&2
@@ -30,12 +32,13 @@ die() {
 
 usage() {
   cat >&2 <<'EOF'
-用法: build-installer-layer.sh --root DIR --work DIR --out-dir DIR --packages FILE --snaps FILE
-  --root      目标系统 rootfs（作为 overlay lowerdir，只读）
-  --work      安装器层构建中间目录（upper/work/merged）
-  --out-dir   产物目录（installer squashfs 与报告）
-  --packages  安装器专用 deb 包清单
-  --snaps     需要暂存的 snap 清单（name/id/revision/size/sha3-384/url）
+用法: build-installer-layer.sh --root DIR --work DIR --out-dir DIR --packages FILE --snaps FILE --layer-name NAME
+  --root        目标系统 rootfs（作为 overlay lowerdir，只读）
+  --work        安装器层构建中间目录（upper/work/merged）
+  --out-dir     产物目录（installer squashfs 与报告）
+  --packages    安装器专用 deb 包清单
+  --snaps       需要暂存的 snap 清单（name/id/revision/size/sha3-384/url）
+  --layer-name  安装器层文件名（来自 iso-profile.conf 的 ISO_LAYERFS_PATH）
 EOF
 }
 
@@ -61,6 +64,14 @@ while (( $# > 0 )); do
       SNAPS_FILE=${2:-}
       shift 2
       ;;
+    --layer-name)
+      LAYER_NAME=${2:-}
+      shift 2
+      ;;
+    --config-dir)
+      CONFIG_DIR=${2:-}
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -71,13 +82,24 @@ while (( $# > 0 )); do
   esac
 done
 
-[[ -n $ROOT_DIR && -n $WORK_DIR && -n $OUT_DIR && -n $PACKAGES_FILE && -n $SNAPS_FILE ]] || {
+[[ -n $ROOT_DIR && -n $WORK_DIR && -n $OUT_DIR && -n $PACKAGES_FILE && -n $SNAPS_FILE && -n $LAYER_NAME ]] || {
   usage
-  die "--root / --work / --out-dir / --packages / --snaps 均为必填"
+  die "--root / --work / --out-dir / --packages / --snaps / --layer-name 均为必填"
 }
 [[ -d $ROOT_DIR ]] || die "目标 rootfs 不存在: $ROOT_DIR"
 [[ -f $PACKAGES_FILE ]] || die "安装器包清单不存在: $PACKAGES_FILE"
 [[ -f $SNAPS_FILE ]] || die "snap 清单不存在: $SNAPS_FILE"
+# 层名必须形如 filesystem.<suffix>.squashfs：casper 按点号回溯父层 filesystem.squashfs。
+if [[ ! $LAYER_NAME =~ ^filesystem\.[a-z0-9]+\.squashfs$ ]]; then
+  die "非法层名 '$LAYER_NAME'（应形如 filesystem.installer.squashfs）"
+fi
+# 安装器启动单元与脚本必须随层交付，缺失则安装器无法运行。
+if [[ -z $CONFIG_DIR ]]; then
+  CONFIG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../config" && pwd)
+fi
+for f in installer-bootstrap.sh xbits-installer-bootstrap.service xbits-subiquity.service; do
+  [[ -f "$CONFIG_DIR/$f" ]] || die "缺少安装器启动文件: $CONFIG_DIR/$f"
+done
 if (( EUID != 0 )); then
   die "需要 root 权限执行（mount/chroot），请在 CI 中通过 sudo 运行"
 fi
@@ -90,7 +112,7 @@ UPPER="$WORK_DIR/upper"
 OVERLAY_WORK="$WORK_DIR/work"
 MERGED="$WORK_DIR/merged"
 SNAP_STAGE="/var/lib/xbits-installer/snaps"
-LAYER_SQUASHFS="$OUT_DIR/filesystem.installer.squashfs"
+LAYER_SQUASHFS="$OUT_DIR/$LAYER_NAME"
 REPORT="$OUT_DIR/installer-layer-report.txt"
 
 rm -rf "$UPPER" "$OVERLAY_WORK" "$MERGED" "$LAYER_SQUASHFS" "$REPORT"
@@ -203,6 +225,26 @@ done < <(grep -vE '^[[:space:]]*(#|$)' "$SNAPS_FILE")
 
 (( SNAP_COUNT > 0 )) || die "未暂存任何 snap"
 
+# AUD-1：把安装器启动脚本与 systemd 单元装进 live 层并启用。
+# 这些只存在于 upperdir（live 层），不会进入目标系统。
+log "安装安装器启动脚本与 systemd 单元"
+install -d "$MERGED/usr/lib/xbits"
+install -m 0755 "$CONFIG_DIR/installer-bootstrap.sh" "$MERGED/usr/lib/xbits/installer-bootstrap.sh"
+install -d "$MERGED/etc/systemd/system"
+install -m 0644 "$CONFIG_DIR/xbits-installer-bootstrap.service" \
+  "$MERGED/etc/systemd/system/xbits-installer-bootstrap.service"
+install -m 0644 "$CONFIG_DIR/xbits-subiquity.service" \
+  "$MERGED/etc/systemd/system/xbits-subiquity.service"
+# 在 live 层启用单元（multi-user.target.wants 是普通符号链接，可进 squashfs）。
+install -d "$MERGED/etc/systemd/system/multi-user.target.wants"
+ln -sfn /etc/systemd/system/xbits-installer-bootstrap.service \
+  "$MERGED/etc/systemd/system/multi-user.target.wants/xbits-installer-bootstrap.service"
+ln -sfn /etc/systemd/system/xbits-subiquity.service \
+  "$MERGED/etc/systemd/system/multi-user.target.wants/xbits-subiquity.service"
+
+# 让 getty@tty1 不与安装器抢 tty1（安装器在 ttyS0，但 tty1 也接管）。
+ln -sfn /dev/null "$MERGED/etc/systemd/system/getty@tty1.service"
+
 cleanup
 trap - EXIT
 
@@ -214,10 +256,13 @@ if [[ -n $WHITEOUTS ]]; then
 fi
 
 log "生成安装器层 squashfs"
+# 与目标层一致排除运行时目录（AUD-9）：upperdir 里可能残留 chroot 期间的临时内容。
 mksquashfs "$UPPER" "$LAYER_SQUASHFS" \
   -noappend \
   -comp zstd \
   -Xcompression-level 15 \
+  -wildcards \
+  -e 'tmp/*' 'proc/*' 'sys/*' 'dev/*' 'run/*' \
   -no-progress
 
 LAYER_BYTES=$(stat -c %s "$LAYER_SQUASHFS")

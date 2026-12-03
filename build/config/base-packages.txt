@@ -37,6 +37,14 @@ iputils-ping                # 二层/三层连通性验证；责任人 dev-agent
 netbase                     # 协议与服务名表；责任人 dev-agent
 ethtool                     # 网卡驱动与特性查询（XDP 原生模式确认）；责任人 dev-agent
 
+# --- 引导与安装前提（AUD-2：装完必须能独立启动，且安装过程不得联网 apt） ---
+# curtin 在 UEFI 下需要这些包才能写引导项；缺失会退化为安装时联网下载而失败。
+grub-efi-amd64              # UEFI 引导加载器（curtin 装引导器必需）；责任人 dev-agent
+grub-efi-amd64-signed       # 签名版 GRUB（curtin 检测到可用即优先使用）；责任人 dev-agent
+shim-signed                 # UEFI 安全启动兼容层（curtin 检测到即安装）；责任人 dev-agent
+efibootmgr                  # 写 UEFI 启动项（curtin 必需）；责任人 dev-agent
+grub2-common                # grub-install/grub-mkconfig 公共组件；责任人 dev-agent
+
 # --- Phase 2 待引入（仅记录意图，本阶段不安装） ---
 # openssh-server            # FP-12：唯一放行服务，随 TASK-13 安全基线一并加固
 # netplan.io                # FP-12/FP-14：网络配置基线（DHCP/静态）

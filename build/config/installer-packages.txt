@@ -11,3 +11,21 @@
 
 # --- Subiquity 运行前提：snapd（26.04 起 Subiquity 仅有 snap 包） ---
 snapd
+
+# --- Subiquity 运行前提：cloud-init ---
+# 依据：subiquity/apt-deps.txt 首行为 cloud-init；server.py 启动时调用
+# cloud_init_status_wait() -> `cloud-init status --wait`，缺失会直接崩溃。
+# 仅进 live 层；目标层由 package-remove.txt 明确禁止 cloud-init。
+cloud-init
+
+# --- curtin 在 live 宿主机实际调用的工具（AUD-2：缺失会退化为联网安装） ---
+rsync                       # curtin extract：把 squashfs 内容 rsync 到目标盘
+parted                      # curtin block-meta：分区表操作
+dosfstools                  # 生成 ESP FAT 文件系统（UEFI 必需）
+squashfs-tools              # 解包/校验目标层 squashfs
+e2fsprogs                   # mkfs.ext4 等（curtin 格式化根分区）
+grub-efi-amd64-bin          # live 侧 grub-install 组件（写 ESP）
+grub2-common                # grub-install 依赖
+mtools                      # ESP FAT 内写文件
+efibootmgr                  # 写 UEFI 启动项
+kmod                        # 目标层内核模块处理
