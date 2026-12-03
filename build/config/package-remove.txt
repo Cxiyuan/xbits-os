@@ -1,12 +1,15 @@
-# 禁止存在于镜像中的软件包清单（FP-01 裁剪基线，机器可读）
+# 禁止存在于【安装后目标系统】中的软件包清单（FP-01 裁剪基线，机器可读）
+#
+# 作用域（PM 裁定，design/feature-spec-os-base.md 0.3）：
+#   本清单只约束安装后目标系统（即 casper/filesystem.squashfs 承载的目标 rootfs）。
+#   live/安装器环境（filesystem.installer.squashfs）为运行 Subiquity 允许携带
+#   snapd / core24 / subiquity，属明确豁免；豁免不得外溢到目标系统。
 #
 # 格式：每行一个 Debian 包名，行内 `#` 之后为理由（人读，不参与解析）。
-# 语义：安装完成后对"已安装且命中本清单"的包执行 purge；构建结束前逐个断言不在镜像中，
-#       任一命中即构建失败。清单中列出但未安装的包视为已满足要求。
-# 消费方：scripts/build-iso.sh、scripts/check-config.sh。
+# 语义：目标 rootfs 安装完成后对"已安装且命中本清单"的包执行 purge；构建结束前逐个断言
+#       不在目标 rootfs 中，任一命中即构建失败。清单中列出但未安装的包视为已满足要求。
+# 消费方：scripts/build-iso.sh（目标 rootfs）、scripts/check-config.sh。
 # 责任人：dev-agent。新增条目必须有理由；删除条目需评审。
-#
-# 说明：本清单是"禁止存在"的硬约束，不依赖上游默认安装集合是否变化。
 
 # --- 桌面与图形环境（底座无图形界面） ---
 ubuntu-desktop

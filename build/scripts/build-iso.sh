@@ -323,11 +323,51 @@ printf '%s\n' '# 网络配置在 TASK-13 安全基线中落地（netplan/DHCP）
 
 cleanup
 
+# live/安装器层：以已收敛的目标系统 rootfs 作为 overlay lowerdir，只把增量
+# （snapd、Subiquity snap 等）打进独立 squashfs，目标系统 squashfs 不含 snapd。
+log "构建 live/安装器层（snapd + Subiquity snap，仅存在于 live 层）"
+bash "$SCRIPT_DIR/build-installer-layer.sh" \
+  --root "$ROOTFS" \
+  --work "$WORK_DIR/installer-layer" \
+  --out-dir "$OUT_DIR" \
+  --packages "$CONFIG_DIR/installer-packages.txt" \
+  --snaps "$CONFIG_DIR/installer-snaps.txt"
+
+INSTALLER_SQUASHFS="$OUT_DIR/filesystem.installer.squashfs"
+[[ -s $INSTALLER_SQUASHFS ]] || die "安装器层 squashfs 未生成: $INSTALLER_SQUASHFS"
+
+# 构建期断言（FP-01 分层口径）：安装器层构建完成后，目标 rootfs 仍不得含 snapd。
+# 安装器层以只读 lowerdir + upperdir 隔离，这条断言证明分层真的生效，而非靠后续清理掩盖。
+if grep -qx 'Package: snapd' "$ROOTFS/var/lib/dpkg/status"; then
+  die "目标系统 rootfs 含 snapd：安装器层污染了目标系统（分层失效）"
+fi
+if [[ -d "$ROOTFS/usr/lib/snapd" || -e "$ROOTFS/usr/bin/snap" || -d "$ROOTFS/var/lib/snapd" ]]; then
+  die "目标系统 rootfs 存在 snapd 相关路径：安装器层污染了目标系统（分层失效）"
+fi
+log "分层断言通过：目标系统 rootfs 无 snapd"
+
 mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk"
 cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
 cp -a "$INITRD_IMAGE" "$ISOROOT/casper/initrd"
+cp -a "$INSTALLER_SQUASHFS" "$ISOROOT/casper/filesystem.installer.squashfs"
+cp -a "$CONFIG_DIR/autoinstall.yaml" "$ISOROOT/autoinstall.yaml"
 ROOTFS_BYTES=$(du -sx --block-size=1 "$ROOTFS" | cut -f1)
 printf '%s\n' "$ROOTFS_BYTES" > "$ISOROOT/casper/filesystem.size"
+# Subiquity 从 /cdrom/casper/install-sources.yaml 读取安装源（见 subiquity models/source.py）。
+# path 相对于 /cdrom/casper；squashfs 方案由 curtin 的 sanitize_source 映射为 fsimage。
+cat > "$ISOROOT/casper/install-sources.yaml" <<EOF
+# 由 build-iso.sh 生成：安装源为目标系统层，不含 snapd（FP-01 分层口径）。
+- variant: server
+  id: xbits-base
+  name:
+    en: "$ISO_PRODUCT"
+  description:
+    en: "Xbits OS Base $UBUNTU_RELEASE target system layer"
+  path: filesystem.squashfs
+  size: $ROOTFS_BYTES
+  type: squashfs
+  default: true
+EOF
 printf '%s (%s) %s\n' "$ISO_PRODUCT" "$(date -u +%Y-%m-%d)" "$UBUNTU_ARCH" > "$ISOROOT/.disk/info"
 
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
@@ -402,6 +442,7 @@ bash "$SCRIPT_DIR/verify-iso.sh" \
 ISO_BYTES=$(stat -c %s "$ISO_PATH")
 ISO_MIB=$(( ISO_BYTES / 1048576 ))
 ISO_SHA256=$(sha256sum "$ISO_PATH" | awk '{ print $1 }')
+INSTALLER_BYTES=$(stat -c %s "$INSTALLER_SQUASHFS")
 printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
 
 {
@@ -414,6 +455,8 @@ printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
   printf 'ubuntu_codename: %s\n' "$UBUNTU_CODENAME"
   printf 'kernel_version: %s\n' "$KERNEL_VERSION"
   printf 'installed_packages: %s\n' "$(wc -l < "$OUT_DIR/package-manifest.txt")"
+  printf 'target_squashfs_bytes: %s\n' "$(stat -c %s "$ISOROOT/casper/filesystem.squashfs")"
+  printf 'installer_layer_bytes: %s\n' "$INSTALLER_BYTES"
 } > "$OUT_DIR/iso-size.txt"
 
 BUILD_END=$(date -u +%s)

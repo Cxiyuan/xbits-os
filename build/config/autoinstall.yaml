@@ -1,0 +1,32 @@
+# Subiquity autoinstall 配置（FP-08 / TASK-09）
+#
+# 用途：人工触发安装时回答安装问题（磁盘布局、区域、键盘等），但**不预置管理账号**。
+# 账号由操作员在安装过程中交互设置（interactive-sections: identity），满足 FP-08
+# “强制设置管理账号”且避免在仓库/镜像中固化默认口令（FP-12 无默认弱口令）。
+#
+# 口径：
+#   - 本文件由 build-iso.sh 放到 ISO 根目录（Subiquity 从 /cdrom/autoinstall.yaml 读取）。
+#   - 本轮只做“配置入库 + 打进 ISO”，不启动安装器、不做安装验证（下阶段做）。
+#   - 安装后目标系统不得出现 snapd：安装源是目标系统层 squashfs，本身不含 snapd。
+#
+# 责任人：dev-agent。修改前需评审，禁止加入明文口令。
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Etc/UTC
+  # 网络由操作员按现场环境处理；不写死构建机 DNS。
+  network:
+    version: 2
+    ethernets: {}
+  # 整盘直装：V1/V2 单盘场景；RAID/多盘属 FP-11，后续按硬件清单扩展。
+  storage:
+    layout:
+      name: direct
+  # 管理账号由操作员交互设置（强制；不在镜像中固化任何口令）。
+  interactive-sections:
+    - identity
+  # SSH 属 FP-12/TASK-13 安全基线范围，本阶段不启用。
+  ssh:
+    install-server: false
