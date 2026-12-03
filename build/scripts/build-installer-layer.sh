@@ -149,6 +149,8 @@ INSTALL_SCRIPT="$WORK_DIR/chroot-install-installer-packages.sh"
 {
   printf '%s\n' '#!/bin/bash' 'set -Eeuo pipefail' 'export DEBIAN_FRONTEND=noninteractive'
   printf 'APT_OPTS=(-o Dir::State::Lists=/tmp/apt-lists -o Dir::Cache=/tmp/apt-cache -o APT::Get::List-Cleanup=0)\n'
+  # apt 在 Dir::State::Lists 下建锁文件，目录必须先存在。
+  printf 'mkdir -p /tmp/apt-lists/partial /tmp/apt-cache/archives/partial\n'
   printf 'apt-get "${APT_OPTS[@]}" update\n'
   printf 'apt-get "${APT_OPTS[@]}" install -y --no-install-recommends'
   printf ' %q' "${INSTALLER_PKGS[@]}"
