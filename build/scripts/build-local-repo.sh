@@ -142,7 +142,7 @@ cat > "$ROOT_DIR/etc/apt/sources.list.d/cdrom.sources" <<EOF
 Types: deb
 URIs: file:///cdrom
 Suites: $CODENAME
-Components: main restricted
+Components: main
 Trusted: yes
 Check-Valid-Until: no
 EOF
