@@ -242,8 +242,10 @@ ln -sfn /etc/systemd/system/xbits-installer-bootstrap.service \
 ln -sfn /etc/systemd/system/xbits-subiquity.service \
   "$MERGED/etc/systemd/system/multi-user.target.wants/xbits-subiquity.service"
 
-# 让 getty@tty1 不与安装器抢 tty1（安装器在 ttyS0，但 tty1 也接管）。
+# 让 getty@tty1 与 serial-getty@ttyS0 都不与安装器抢 tty。
+# 安装器经 subiquity-service 自带的 agetty 独占 ttyS0（CI 与串口控制台都走 ttyS0）。
 ln -sfn /dev/null "$MERGED/etc/systemd/system/getty@tty1.service"
+ln -sfn /dev/null "$MERGED/etc/systemd/system/serial-getty@ttyS0.service"
 
 cleanup
 trap - EXIT

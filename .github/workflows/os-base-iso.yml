@@ -252,15 +252,14 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 安装 QEMU、OVMF 与 sshpass
+      - name: 安装 QEMU、OVMF 与安装验证工具
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             qemu-system-x86 \
             qemu-utils \
             ovmf \
-            dosfstools \
-            mtools \
+            cloud-image-utils \
             openssl \
             sshpass
           test -f /usr/share/OVMF/OVMF_CODE_4M.fd

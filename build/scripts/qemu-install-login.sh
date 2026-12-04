@@ -66,7 +66,7 @@ done
 [[ $TIMEOUT =~ ^[0-9]+$ ]] || die "非法超时: $TIMEOUT"
 mkdir -p "$OUT_DIR"
 
-for cmd in qemu-system-x86_64 qemu-img timeout sshpass mkfs.vfat mcopy mmd openssl; do
+for cmd in qemu-system-x86_64 qemu-img timeout sshpass cloud-localds openssl; do
   command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
 done
 
@@ -138,12 +138,9 @@ EOF
 
 SEED_IMG="$OUT_DIR/seed.img"
 rm -f "$SEED_IMG"
-# cloud-init NoCloud 要求卷标 CIDATA。
-dd if=/dev/zero of="$SEED_IMG" bs=1M count=4 status=none
-mkfs.vfat -F 12 -n CIDATA "$SEED_IMG" >/dev/null
-mmd -i "$SEED_IMG" ::/user-data ::/meta-data
-mcopy -i "$SEED_IMG" "$SEED_DIR/user-data" ::/user-data
-mcopy -i "$SEED_IMG" "$SEED_DIR/meta-data" ::/meta-data
+# 用 cloud-localds 生成标准 NoCloud seed（卷标 CIDATA，含 user-data/meta-data）。
+# 手搓 mkfs.vfat 曾导致 cloud-init 的 DataSourceNoCloud 读取失败，故改为上游标准做法。
+cloud-localds "$SEED_IMG" "$SEED_DIR/user-data" "$SEED_DIR/meta-data"
 
 # --- 安装阶段 ---
 VARS_INSTALL="$OUT_DIR/OVMF_VARS.install.fd"

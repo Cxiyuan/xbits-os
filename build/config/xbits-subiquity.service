@@ -1,22 +1,20 @@
 [Unit]
-Description=Xbits Subiquity installer on tty1 and ttyS0
+Description=Xbits Subiquity installer on ttyS0
 After=xbits-installer-bootstrap.service
 Requires=xbits-installer-bootstrap.service
-# 安装器是本 live 介质的主用途；不要因为 getty 抢占 tty1 而延迟。
-Conflicts=getty@tty1.service
-After=getty@tty1.service
+# 安装器是本 live 介质的主用途。subiquity-service 自身会 exec agetty 接管指定 tty，
+# 因此必须让本单元独占 ttyS0：屏蔽 getty@tty1 和 serial-getty@ttyS0，避免被抢占。
+Conflicts=getty@tty1.service serial-getty@ttyS0.service
+After=getty@tty1.service serial-getty@ttyS0.service
+Before=serial-getty@ttyS0.service
 
 [Service]
 Type=simple
-# 串口优先：QEMU 冒烟通过 ttyS0 观察，托管 runner 无图形控制台。
 Environment=SNAPD_DEBUG=0
 ExecStart=/snap/bin/subiquity.subiquity-service ttyS0
-StandardInput=ttyS0
-StandardOutput=ttyS0
-StandardError=ttyS0
-TTYPath=/dev/ttyS0
-TTYReset=yes
-TTYVHangup=yes
+# 不要用 systemd 的 TTYPath/StandardInput 抢 tty：subiquity-service 会自行 exec agetty。
+StandardOutput=journal
+StandardError=journal
 Restart=no
 # TCG 下安装器启动慢属环境限制，给足上限但不无限等待。
 TimeoutStartSec=900
