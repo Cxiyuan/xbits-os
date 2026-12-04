@@ -119,6 +119,11 @@ autoinstall:
   keyboard:
     layout: us
   timezone: Etc/UTC
+  # 显式声明空网络配置：autoinstall 缺省会自动探测并 netplan apply，
+  # 在无外部网络的测试环境会卡在 wait-online。空 ethernets 让安装跳过网络应用。
+  network:
+    version: 2
+    ethernets: {}
   # 离线：不配置任何上游 mirror，安装源由 ISO 内 cdrom.sources 提供。
   apt:
     preserve_sources_list: true
