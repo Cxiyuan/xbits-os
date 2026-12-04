@@ -145,7 +145,7 @@ while IFS= read -r line; do
       die "禁用清单未知类型 '$kind'（应为 pkg|path）"
       ;;
   esac
-done < "$LIST_FILE"
+done < <(parse_list)
 
 if (( checked == 0 )); then
   die "禁用清单为空"
