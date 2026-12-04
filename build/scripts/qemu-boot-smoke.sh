@@ -102,7 +102,7 @@ if [[ -n $OVMF_VARS ]]; then
 fi
 
 QEMU_ARGS=(
-  -machine q35,accel="$ACCEL"
+  -machine "q35,accel=$ACCEL"
   -m 4096
   -smp 2
   -display none
