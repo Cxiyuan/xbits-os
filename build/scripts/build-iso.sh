@@ -319,8 +319,6 @@ log "清理构建期临时状态"
 chroot "$ROOTFS" apt-get clean
 rm -rf "$ROOTFS/var/lib/apt/lists" "$ROOTFS/var/cache/apt/archives"
 mkdir -p "$ROOTFS/var/lib/apt/lists/partial" "$ROOTFS/var/cache/apt/archives/partial"
-printf '%s\n' '# 网络配置在 TASK-13 安全基线中落地（netplan/DHCP）；基线镜像不写入构建机的 DNS。' \
-  > "$ROOTFS/etc/resolv.conf"
 
 cleanup
 
@@ -362,6 +360,11 @@ if [[ ! -f "$ROOTFS/etc/apt/sources.list.d/cdrom.sources" ]]; then
   die "目标层缺少 cdrom.sources（离线安装源）"
 fi
 log "离线源断言通过：目标层仅本地介质源"
+
+# 离线仓库下载（chroot 内 apt-get update）已结束，现在再清空构建机的 DNS，
+# 保证目标系统镜像不写入构建环境网络配置。
+printf '%s\n' '# 网络配置在 TASK-13 安全基线中落地（netplan/DHCP）；基线镜像不写入构建机的 DNS。' \
+  > "$ROOTFS/etc/resolv.conf"
 
 mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk"
 cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
