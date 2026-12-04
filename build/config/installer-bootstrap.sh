@@ -25,6 +25,7 @@ fi
 
 install_snap() {
   local name=$1
+  shift
   local file
   file=$(find "$SNAP_DIR" -maxdepth 1 -type f -name "${name}_*.snap" -print -quit)
   if [[ -z $file ]]; then
@@ -36,13 +37,14 @@ install_snap() {
     return 0
   fi
   log "离线安装 $name：$file"
-  snap install --dangerous "$file"
+  # 透传额外参数（subiquity 是 classic confinement 快照，离线安装必须 --classic）。
+  snap install --dangerous "$@" "$file"
 }
 
 # 2) 依次安装 base / snapd / subiquity（base 必须先于依赖它的 snap）。
 install_snap core24
 install_snap snapd
-install_snap subiquity
+install_snap subiquity --classic
 
 # 3) 证据：把 snap list 打到串口日志，供 CI 断言「三组件可见」。
 log "snap list 输出："
