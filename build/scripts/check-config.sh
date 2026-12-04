@@ -526,7 +526,8 @@ check_installer_layer() {
   local bootstrap="$CONFIG_DIR/installer-bootstrap.sh"
   local unit_boot="$CONFIG_DIR/xbits-installer-bootstrap.service"
   local unit_sub="$CONFIG_DIR/xbits-subiquity.service"
-  for f in "$bootstrap" "$unit_boot" "$unit_sub"; do
+  local dropin="$CONFIG_DIR/snap.subiquity.subiquity-service.override.conf"
+  for f in "$bootstrap" "$unit_boot" "$unit_sub" "$dropin"; do
     if [[ ! -f $f ]]; then
       fail "安装器启动链缺少文件: $f"
     fi
@@ -538,10 +539,13 @@ check_installer_layer() {
   if [[ -f $unit_boot ]] && ! grep -q 'ExecStart=/usr/lib/xbits/installer-bootstrap.sh' "$unit_boot"; then
     fail "xbits-installer-bootstrap.service 未指向 /usr/lib/xbits/installer-bootstrap.sh"
   fi
-  if [[ -f $unit_sub ]] && ! grep -q '/snap/bin/subiquity' "$unit_sub"; then
-    fail "xbits-subiquity.service 未启动 subiquity snap"
+  if [[ -f $unit_sub ]] && ! grep -qE 'systemctl[^#]*start snap\.subiquity\.subiquity-service\.service' "$unit_sub"; then
+    fail "xbits-subiquity.service 未启动 snapd 单元 snap.subiquity.subiquity-service.service"
   fi
-  info "安装器启动链: bootstrap 脚本 + 两个 systemd 单元齐全"
+  if [[ -f $dropin ]] && ! grep -qE '^ExecStart=/snap/subiquity/current/usr/bin/subiquity-service ttyS0$' "$dropin"; then
+    fail "drop-in 未把 subiquity-service 参数改为 ttyS0"
+  fi
+  info "安装器启动链: bootstrap 脚本 + daemon 单元 drop-in 齐全"
 
   # --- 目标层禁用清单（AUD-5）：与产物期共用，必须覆盖 snap 生态 ---
   local forbidden="$CONFIG_DIR/target-forbidden.txt"
