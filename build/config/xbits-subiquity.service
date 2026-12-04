@@ -6,12 +6,13 @@ Requires=xbits-installer-bootstrap.service
 # 因此必须让本单元独占 ttyS0：屏蔽 getty@tty1 和 serial-getty@ttyS0，避免被抢占。
 Conflicts=getty@tty1.service serial-getty@ttyS0.service
 After=getty@tty1.service serial-getty@ttyS0.service
-Before=serial-getty@ttyS0.service
 
 [Service]
 Type=simple
 Environment=SNAPD_DEBUG=0
-ExecStart=/snap/bin/subiquity.subiquity-service ttyS0
+# 先向串口打一行启动标记，便于 CI 区分「单元没起来」与「起来了但后续失败」；
+# 之后由 subiquity-service 自行 exec agetty 接管 ttyS0。
+ExecStart=/bin/sh -c 'echo "[xbits-installer] 启动 subiquity-service（ttyS0）" >/dev/ttyS0; exec /snap/bin/subiquity.subiquity-service ttyS0'
 # 不要用 systemd 的 TTYPath/StandardInput 抢 tty：subiquity-service 会自行 exec agetty。
 StandardOutput=journal
 StandardError=journal

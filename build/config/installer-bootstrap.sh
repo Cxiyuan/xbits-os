@@ -58,5 +58,14 @@ for name in core24 snapd subiquity; do
 done
 log "三组件已安装：core24 / snapd / subiquity"
 
+# 4) 断言安装器启动入口存在，并把 /snap/bin 打到串口作为证据。
+log "/snap/bin 内容："
+ls -1 /snap/bin || true
+if [[ ! -x /snap/bin/subiquity.subiquity-service ]]; then
+  log "ERROR: 缺少安装器入口 /snap/bin/subiquity.subiquity-service"
+  exit 1
+fi
+log "安装器入口存在：/snap/bin/subiquity.subiquity-service"
+
 touch "$MARKER"
 log "安装器准备完成"
