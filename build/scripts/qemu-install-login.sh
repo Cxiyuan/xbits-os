@@ -164,8 +164,14 @@ timeout --signal=TERM --kill-after=60 "$TIMEOUT" qemu-system-x86_64 \
   -no-reboot || INSTALL_RC=$?
 
 INSTALL_DONE="no"
-if grep -qiE 'Install complete|installation complete|reboot.*required|subiquity.*finished|FINISHED' "$INSTALL_LOG" 2>/dev/null; then
+# 成功安装后 Subiquity 请求重启，配合 -no-reboot 使 QEMU 以 0 退出。
+# 超时(124)或异常退出即视为未完成；不再用日志子串判断（曾误命中 FINISHED）。
+if [[ $INSTALL_RC -eq 0 ]]; then
   INSTALL_DONE="yes"
+fi
+MARKER_SEEN="no"
+if grep -qiE 'Install complete|installation complete|reboot.*required|subiquity.*finished' "$INSTALL_LOG" 2>/dev/null; then
+  MARKER_SEEN="yes"
 fi
 PANIC="no"
 if grep -qiE 'Kernel panic|Call Trace:' "$INSTALL_LOG" 2>/dev/null; then
@@ -178,6 +184,7 @@ fi
   printf 'install_qemu_exit_code: %s\n' "$INSTALL_RC"
   printf 'install_log_bytes: %s\n' "$(stat -c %s "$INSTALL_LOG" 2>/dev/null || echo 0)"
   printf 'install_completed: %s\n' "$INSTALL_DONE"
+  printf 'install_marker_seen: %s\n' "$MARKER_SEEN"
   printf 'kernel_panic: %s\n' "$PANIC"
 } > "$REPORT"
 
@@ -190,8 +197,9 @@ fi
 
 # --- 首次登录阶段：从安装盘引导 ---
 log "首次登录阶段：从安装盘引导"
-VARS_LOGIN="$OUT_DIR/OVMF_VARS.login.fd"
-cp "$OVMF_VARS" "$VARS_LOGIN"
+# 复用安装阶段的 OVMF 变量：curtin/efibootmgr 写入的 NVRAM 启动项在安装阶段已落到
+# VARS_INSTALL，若这里换回原始空变量，启动项丢失，固件只能回落到 PXE/EFI Shell。
+VARS_LOGIN="$VARS_INSTALL"
 SSH_PORT=2222
 
 qemu-system-x86_64 \
@@ -199,7 +207,7 @@ qemu-system-x86_64 \
   -m 4096 -smp 2 -display none \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
   -drive "if=pflash,format=raw,file=$VARS_LOGIN" \
-  -drive "file=$DISK,if=virtio,format=qcow2" \
+  -drive "file=$DISK,if=virtio,format=qcow2,bootindex=1" \
   -boot order=c \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
   -device virtio-net-pci,netdev=n0 \
