@@ -29,3 +29,4 @@ grub2-common                # grub-install 依赖
 mtools                      # ESP FAT 内写文件
 efibootmgr                  # 写 UEFI 启动项
 kmod                        # 目标层内核模块处理
+lvm2                        # 提供 pvscan：Subiquity 块探测调用，缺失会写 crash 报告
