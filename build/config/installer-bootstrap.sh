@@ -59,13 +59,15 @@ done
 log "三组件已安装：core24 / snapd / subiquity"
 
 # 4) 断言安装器启动入口存在，并把 /snap/bin 打到串口作为证据。
+# subiquity-service 是 daemon app：入口在 snap 内部，不在 /snap/bin；
+# 由 snapd 生成的 snap.subiquity.subiquity-service.service 启动（参数由 drop-in 改为 ttyS0）。
 log "/snap/bin 内容："
 ls -1 /snap/bin || true
-if [[ ! -x /snap/bin/subiquity.subiquity-service ]]; then
-  log "ERROR: 缺少安装器入口 /snap/bin/subiquity.subiquity-service"
+if [[ ! -x /snap/subiquity/current/usr/bin/subiquity-service ]]; then
+  log "ERROR: 缺少安装器入口 /snap/subiquity/current/usr/bin/subiquity-service"
   exit 1
 fi
-log "安装器入口存在：/snap/bin/subiquity.subiquity-service"
+log "安装器入口存在：/snap/subiquity/current/usr/bin/subiquity-service"
 
 touch "$MARKER"
 log "安装器准备完成"
