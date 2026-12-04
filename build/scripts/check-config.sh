@@ -542,8 +542,8 @@ check_installer_layer() {
   if [[ -f $unit_sub ]] && ! grep -qE 'systemctl[^#]*start snap\.subiquity\.subiquity-service\.service' "$unit_sub"; then
     fail "xbits-subiquity.service 未启动 snapd 单元 snap.subiquity.subiquity-service.service"
   fi
-  if [[ -f $dropin ]] && ! grep -qE '^ExecStart=/snap/subiquity/current/usr/bin/subiquity-service ttyS0$' "$dropin"; then
-    fail "drop-in 未把 subiquity-service 参数改为 ttyS0"
+  if [[ -f $dropin ]] && ! grep -qE '^ExecStart=/usr/bin/snap run subiquity\.subiquity-service ttyS0$' "$dropin"; then
+    fail "drop-in 未把 subiquity-service 经 snap run 指向 ttyS0"
   fi
   info "安装器启动链: bootstrap 脚本 + daemon 单元 drop-in 齐全"
 
