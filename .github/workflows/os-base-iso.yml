@@ -277,7 +277,7 @@ jobs:
           iso=$(ls out/*.iso | head -1)
           echo "ISO: $iso"
           sudo bash build/scripts/qemu-install-login.sh \
-            --iso "$iso" --out-dir out/qemu-install --timeout 3600 2>&1 \
+            --iso "$iso" --out-dir out/qemu-install --timeout 2400 2>&1 \
             | tee out/qemu-install/install-login.log
 
       - name: 归档安装与登录证据

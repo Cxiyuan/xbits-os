@@ -97,7 +97,8 @@ fi
 if [[ -z $CONFIG_DIR ]]; then
   CONFIG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../config" && pwd)
 fi
-for f in installer-bootstrap.sh xbits-installer-bootstrap.service xbits-subiquity.service; do
+for f in installer-bootstrap.sh xbits-installer-bootstrap.service xbits-subiquity.service \
+  snap.subiquity.subiquity-service.override.conf; do
   [[ -f "$CONFIG_DIR/$f" ]] || die "缺少安装器启动文件: $CONFIG_DIR/$f"
 done
 if (( EUID != 0 )); then
@@ -235,6 +236,11 @@ install -m 0644 "$CONFIG_DIR/xbits-installer-bootstrap.service" \
   "$MERGED/etc/systemd/system/xbits-installer-bootstrap.service"
 install -m 0644 "$CONFIG_DIR/xbits-subiquity.service" \
   "$MERGED/etc/systemd/system/xbits-subiquity.service"
+# snapd 为 daemon app subiquity-service 生成的单元默认跑 tty1；用 drop-in 改为 ttyS0。
+# snapd 单元在安装 snap 时生成，drop-in 预先放好即可生效。
+install -d "$MERGED/etc/systemd/system/snap.subiquity.subiquity-service.service.d"
+install -m 0644 "$CONFIG_DIR/snap.subiquity.subiquity-service.override.conf" \
+  "$MERGED/etc/systemd/system/snap.subiquity.subiquity-service.service.d/override.conf"
 # 在 live 层启用单元（multi-user.target.wants 是普通符号链接，可进 squashfs）。
 install -d "$MERGED/etc/systemd/system/multi-user.target.wants"
 ln -sfn /etc/systemd/system/xbits-installer-bootstrap.service \
