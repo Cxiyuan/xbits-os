@@ -257,17 +257,30 @@ detect_nic() {
   printf '%s\n' "$nic"
 }
 
+nic_mac() {
+  # netplan 用 MAC 匹配网卡：可预测网卡名依赖 PCI 拓扑，安装介质与安装后
+  # 系统的设备顺序可能不同（名称漂移），MAC 才稳定。
+  local nic=$1 mac=""
+  mac=$(cat "/sys/class/net/$nic/address") || fail "无法读取网卡 MAC: $nic"
+  [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || fail "网卡 MAC 格式非法: $mac"
+  printf '%s\n' "$mac"
+}
+
 write_netplan() {
-  local nic
+  local nic mac
   nic=$(detect_nic)
-  log "写 netplan 静态配置（网卡 $nic -> $CFG_IP，网关 $CFG_GATEWAY，DNS $CFG_DNS）"
+  mac=$(nic_mac "$nic")
+  log "写 netplan 静态配置（网卡 $nic MAC $mac -> $CFG_IP，网关 $CFG_GATEWAY，DNS $CFG_DNS）"
   mkdir -p "$TARGET/etc/netplan"
   cat > "$TARGET/etc/netplan/00-xbits-static.yaml" <<EOF
 # 由 Xbits 安装器生成：安装时输入的静态网络配置。
+# 以 MAC 匹配（netplan match），避免安装介质与安装后系统的网卡名漂移导致配置失效。
 network:
   version: 2
   ethernets:
-    $nic:
+    xbits-primary:
+      match:
+        macaddress: "$mac"
       addresses: [$CFG_IP]
       routes:
         - to: default
