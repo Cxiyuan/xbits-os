@@ -668,7 +668,7 @@ check_preinstall_and_selftest() {
   # 安装顺序：预装文件 -> 预装 deb -> ldconfig -> target-forbidden 复验。
   mapfile -t install_order < <(
     grep -nE '^  (install_preinstall_files|install_preinstall_debs|run_ldconfig|verify_target_forbidden)$' \
-      "$installer" | cut -d: -f2
+      "$installer" | sed 's/^[0-9]*:[[:space:]]*//'
   )
   if [[ ${install_order[*]} != "install_preinstall_files install_preinstall_debs run_ldconfig verify_target_forbidden" ]]; then
     fail "installer.sh 安装顺序错误: ${install_order[*]}"
