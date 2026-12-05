@@ -101,14 +101,14 @@ jobs:
           pkgdir=$(mktemp -d)
           mkdir -p "$pkgdir/DEBIAN" "$pkgdir/usr/share/xbits-preinstall-selftest"
           cat > "$pkgdir/DEBIAN/control" <<'EOF'
-Package: xbits-preinstall-selftest
-Version: 1.0.0
-Architecture: all
-Maintainer: Xbits CI <ci@example.invalid>
-Section: misc
-Priority: optional
-Description: CI synthetic preinstall package for channel verification
-EOF
+          Package: xbits-preinstall-selftest
+          Version: 1.0.0
+          Architecture: all
+          Maintainer: Xbits CI <ci@example.invalid>
+          Section: misc
+          Priority: optional
+          Description: CI synthetic preinstall package for channel verification
+          EOF
           printf 'xbits-preinstall-channel-ok\n' > "$pkgdir/usr/share/xbits-preinstall-selftest/marker.txt"
           chmod 0644 "$pkgdir/usr/share/xbits-preinstall-selftest/marker.txt"
           mkdir -p build/preinstall
