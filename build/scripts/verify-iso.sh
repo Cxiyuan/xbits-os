@@ -205,6 +205,8 @@ if xorriso -osirrox on -indev "$ISO_PATH" -find /xbits/preinstall-files -type f 
 else
   printf '预装文件目录: 无（空输入）\n'
 fi
+
+KERNEL_BYTES=$(stat -c %s "$TMP_DIR/vmlinuz")
 if (( KERNEL_BYTES < 1048576 )); then
   die "内核镜像异常偏小: $KERNEL_BYTES 字节"
 fi
