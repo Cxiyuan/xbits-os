@@ -480,7 +480,7 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     echo "=== id ==="
     id
     echo "=== preinstall package ==="
-    dpkg-query -W -f='${Package} ${Version} ${Status}\n' xbits-preinstall-selftest 2>/dev/null || echo PREINSTALL_PKG_MISSING
+    dpkg-query -W -f="\${Package} \${Version} \${Status}\n" xbits-preinstall-selftest 2>/dev/null || echo PREINSTALL_PKG_MISSING
     if [ -f /usr/share/xbits-preinstall-selftest/marker.txt ]; then
       cat /usr/share/xbits-preinstall-selftest/marker.txt
     else
