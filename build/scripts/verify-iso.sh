@@ -191,7 +191,20 @@ if [[ -f "$TMP_DIR/preinstall-deps/MANIFEST.txt" ]]; then
   fi
 fi
 
-KERNEL_BYTES=$(stat -c %s "$TMP_DIR/vmlinuz")
+# 预装文件目录：用与安装器相同的校验器检查 SHA256/链接/权限清单与集合一致性。
+PREINSTALL_FILES_TMP="$TMP_DIR/preinstall-files"
+if xorriso -osirrox on -indev "$ISO_PATH" -find /xbits/preinstall-files -type f 2>/dev/null \
+  | grep -q '/xbits/preinstall-files/'; then
+  xorriso -osirrox on -indev "$ISO_PATH" -extract /xbits/preinstall-files \
+    "$PREINSTALL_FILES_TMP" >/dev/null 2>&1 || die "无法从 ISO 提取预装文件目录"
+  bash "$SCRIPT_DIR/verify-preinstall-files.sh" \
+    --root "$PREINSTALL_FILES_TMP" \
+    --forbidden-list "$CONFIG_DIR/target-forbidden.txt" \
+    || die "预装文件目录校验失败"
+  printf '预装文件目录: 校验通过（SHA256/链接/权限清单与集合一致）\n'
+else
+  printf '预装文件目录: 无（空输入）\n'
+fi
 if (( KERNEL_BYTES < 1048576 )); then
   die "内核镜像异常偏小: $KERNEL_BYTES 字节"
 fi
@@ -265,6 +278,7 @@ unsquashfs -ll "$TMP_DIR/installer-layer.squashfs" > "$TMP_DIR/installer.list" \
 for artifact in \
   '/usr/lib/xbits/installer.sh' \
   '/usr/lib/xbits/verify-target-clean.sh' \
+  '/usr/lib/xbits/verify-preinstall-files.sh' \
   '/usr/lib/xbits/target-forbidden.txt' \
   '/etc/systemd/system/xbits-installer.service' \
   '/etc/systemd/system/multi-user.target.wants/xbits-installer.service'; do
@@ -275,6 +289,7 @@ done
 # 安装期校验用的清单/脚本只能存在于安装器层，不得进入目标系统运行态。
 for artifact in \
   '/usr/lib/xbits/verify-target-clean.sh' \
+  '/usr/lib/xbits/verify-preinstall-files.sh' \
   '/usr/lib/xbits/target-forbidden.txt'; do
   if grep -qF "squashfs-root$artifact" "$TMP_DIR/squashfs.list"; then
     die "目标系统层包含安装期校验文件（不应暴露给运行态）: $artifact"

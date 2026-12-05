@@ -453,6 +453,21 @@ else
 fi
 PREINSTALL_TOTAL_BYTES=$(( PREINSTALL_BYTES + PREINSTALL_DEPS_BYTES ))
 
+# 预装文件目录：按根镜像映射复制到 ISO，生成 SHA256/链接/权限清单（路径安全由脚本校验）。
+log "收集预装文件目录（按根镜像映射）"
+PREINSTALL_FILES_SRC="$PROJECT_DIR/preinstall-files"
+PREINSTALL_FILES_ISO_DIR="$ISOROOT/xbits/preinstall-files"
+PREINSTALL_FILES_REPORT="$OUT_DIR/preinstall-files-report.txt"
+bash "$SCRIPT_DIR/prepare-preinstall-files.sh" \
+  --source "$PREINSTALL_FILES_SRC" \
+  --iso-dir "$PREINSTALL_FILES_ISO_DIR" \
+  --report "$PREINSTALL_FILES_REPORT" \
+  --forbidden-list "$CONFIG_DIR/target-forbidden.txt"
+PREINSTALL_FILES_COUNT=$(awk -F': ' '/^files:/{ print $2 }' "$PREINSTALL_FILES_REPORT")
+PREINSTALL_FILES_SYMLINKS=$(awk -F': ' '/^symlinks:/{ print $2 }' "$PREINSTALL_FILES_REPORT")
+PREINSTALL_FILES_BYTES=$(awk -F': ' '/^bytes:/{ print $2 }' "$PREINSTALL_FILES_REPORT")
+log "预装文件: $PREINSTALL_FILES_COUNT 个，符号链接 $PREINSTALL_FILES_SYMLINKS 个，共 $PREINSTALL_FILES_BYTES 字节（体积仅记录）"
+
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
 mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
   -noappend \
@@ -548,6 +563,9 @@ printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
   printf 'preinstall_deps: %s\n' "$PREINSTALL_DEPS_COUNT"
   printf 'preinstall_deps_bytes: %s\n' "$PREINSTALL_DEPS_BYTES"
   printf 'preinstall_total_bytes: %s\n' "$PREINSTALL_TOTAL_BYTES"
+  printf 'preinstall_files: %s\n' "$PREINSTALL_FILES_COUNT"
+  printf 'preinstall_file_symlinks: %s\n' "$PREINSTALL_FILES_SYMLINKS"
+  printf 'preinstall_files_bytes: %s\n' "$PREINSTALL_FILES_BYTES"
 } > "$OUT_DIR/iso-size.txt"
 
 BUILD_END=$(date -u +%s)

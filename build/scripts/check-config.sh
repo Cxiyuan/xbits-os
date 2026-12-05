@@ -611,8 +611,13 @@ check_preinstall_and_selftest() {
   local qemu="$SCRIPT_DIR/qemu-install-login.sh"
   local resolve_script="$SCRIPT_DIR/resolve-preinstall-deps.sh"
   local negative_script="$SCRIPT_DIR/negative-preinstall-test.sh"
+  local files_dir="$PROJECT_DIR/preinstall-files"
+  local prepare_files_script="$SCRIPT_DIR/prepare-preinstall-files.sh"
+  local verify_files_script="$SCRIPT_DIR/verify-preinstall-files.sh"
+  local negative_files_script="$SCRIPT_DIR/negative-preinstall-files-test.sh"
   local workflow="$REPO_DIR/.github/workflows/os-base-iso.yml"
   local deb count=0
+  local -a install_order=()
 
   [[ -d $pre ]] || fail "缺少预装包目录: build/preinstall"
   [[ -f "$pre/README.md" ]] || fail "缺少预装包说明: build/preinstall/README.md"
@@ -627,6 +632,12 @@ check_preinstall_and_selftest() {
     info "preinstall: $count 个已提交 deb（dpkg-deb 格式校验通过）"
   else
     info "preinstall: 仓库内暂无 deb（CI 会生成合成测试 deb）"
+  fi
+
+  [[ -d $files_dir ]] || fail "缺少预装文件目录: build/preinstall-files"
+  [[ -f "$files_dir/README.md" ]] || fail "缺少预装文件说明: build/preinstall-files/README.md"
+  if [[ -e "$files_dir/.gitignore" ]]; then
+    fail "preinstall-files 不得使用 .gitignore 忽略二进制/库文件"
   fi
 
   [[ -f $src ]] || fail "缺少 XDP 自测源码: build/selftest/xdp_min.c"
@@ -644,8 +655,9 @@ check_preinstall_and_selftest() {
     fail "base-packages 缺少 bpftool（eBPF/XDP 自测依赖）"
   fi
 
-  for needle in 'dpkg -i' 'install_preinstall_debs' 'verify_target_forbidden' \
-    'preinstall-deps' 'TARGET_VERIFY_LIST' 'SHA256SUMS'; do
+  for needle in 'dpkg -i' 'install_preinstall_debs' 'install_preinstall_files' \
+    'verify_target_forbidden' 'preinstall-deps' 'preinstall-files' \
+    'TARGET_VERIFY_LIST' 'PREINSTALL_FILES_VERIFY' 'run_ldconfig' 'ld.so.conf.d' 'SHA256SUMS'; do
     if ! grep -qF "$needle" "$installer"; then
       fail "installer.sh 缺少预装/复验逻辑: '$needle'"
     fi
@@ -653,13 +665,23 @@ check_preinstall_and_selftest() {
   if grep -qE -- '--force-depends|--force-yes|--allow-unauthenticated' "$installer"; then
     fail "installer.sh 使用了依赖/签名强制选项（禁止绕过）"
   fi
-  for needle in '/usr/lib/xbits/verify-target-clean.sh' '/usr/lib/xbits/target-forbidden.txt'; do
+  # 安装顺序：预装文件 -> 预装 deb -> ldconfig -> target-forbidden 复验。
+  mapfile -t install_order < <(
+    grep -nE '^  (install_preinstall_files|install_preinstall_debs|run_ldconfig|verify_target_forbidden)$' \
+      "$installer" | cut -d: -f2
+  )
+  if [[ ${install_order[*]} != "install_preinstall_files install_preinstall_debs run_ldconfig verify_target_forbidden" ]]; then
+    fail "installer.sh 安装顺序错误: ${install_order[*]}"
+  fi
+  for needle in '/usr/lib/xbits/verify-target-clean.sh' '/usr/lib/xbits/target-forbidden.txt' \
+    '/usr/lib/xbits/verify-preinstall-files.sh'; do
     if ! grep -qF "$needle" "$layer_script"; then
       fail "build-installer-layer.sh 未携带安装期校验文件: '$needle'"
     fi
   done
 
   for needle in 'resolve-preinstall-deps.sh' 'preinstall-deps' 'SHA256SUMS' \
+    'prepare-preinstall-files.sh' 'preinstall-files' \
     'usr/lib/xbits/selftest/xdp_min.o'; do
     if ! grep -qF "$needle" "$build_iso"; then
       fail "build-iso.sh 缺少 '$needle'"
@@ -675,16 +697,25 @@ check_preinstall_and_selftest() {
     fi
   done
   [[ -f $negative_script ]] || fail "缺少 negative-preinstall-test.sh"
+  [[ -f $prepare_files_script ]] || fail "缺少 prepare-preinstall-files.sh"
+  [[ -f $verify_files_script ]] || fail "缺少 verify-preinstall-files.sh"
+  [[ -f $negative_files_script ]] || fail "缺少 negative-preinstall-files-test.sh"
+  for needle in 'SHA256SUMS' 'SYMLINKS.txt' 'MODES.txt' 'realpath' 'safe_rel'; do
+    if ! grep -qF "$needle" "$verify_files_script"; then
+      fail "verify-preinstall-files.sh 缺少 '$needle'"
+    fi
+  done
 
   for needle in 'preinstall-deps' '集合与 SHA256SUMS' 'MANIFEST.txt' \
-    'verify-target-clean.sh'; do
+    'verify-target-clean.sh' 'preinstall-files' 'verify-preinstall-files.sh'; do
     if ! grep -qF "$needle" "$verify_iso"; then
       fail "verify-iso.sh 缺少 '$needle'"
     fi
   done
 
   for needle in 'xbits-preinstall-selftest' 'preinstall deps' 'hello' 'xxd' \
-    'target-forbidden 复验通过' 'XDP_NATIVE_VETH_DETACH_OK' 'ebpf-selftest.log'; do
+    'target-forbidden 复验通过' 'XDP_NATIVE_VETH_DETACH_OK' 'ebpf-selftest.log' \
+    '/opt/xbits/selftest' 'PREINSTALL_FILE_EXEC_OK' 'ldconfig -p' 'sha256sum'; do
     if ! grep -qF -- "$needle" "$qemu"; then
       fail "qemu-install-login.sh 缺少 '$needle'"
     fi
@@ -693,13 +724,19 @@ check_preinstall_and_selftest() {
   if ! grep -qF 'negative-preinstall-test.sh' "$workflow"; then
     fail "工作流缺少缺依赖负向测试步骤"
   fi
+  if ! grep -qF 'negative-preinstall-files-test.sh' "$workflow"; then
+    fail "工作流缺少预装文件校验负向测试步骤"
+  fi
   if ! grep -qF 'Depends: hello' "$workflow" || ! grep -qF 'Recommends: xxd' "$workflow"; then
     fail "工作流合成 deb 未覆盖 Depends/Recommends 依赖解析"
   fi
   if ! grep -qF 'dpkg-dev' "$workflow"; then
     fail "工作流构建依赖缺少 dpkg-dev（dpkg-scanpackages）"
   fi
-  info "preinstall/eBPF: 依赖解析、离线模拟、负向测试、复验与 veth native 断言齐备"
+  if ! grep -qF 'cp /bin/true' "$workflow" || ! grep -qF 'gcc -shared' "$workflow"; then
+    fail "工作流缺少合成预装文件资产（可执行 + 最小 .so）"
+  fi
+  info "preinstall/eBPF/firmware: 依赖解析、离线模拟、负向测试、复验、预装文件与 veth native 断言齐备"
 }
 
 check_scripts() {

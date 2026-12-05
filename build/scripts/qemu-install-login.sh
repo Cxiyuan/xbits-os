@@ -488,6 +488,21 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     fi
     echo "=== preinstall deps ==="
     dpkg-query -W -f="\${Package} \${Version} \${Status}\n" hello xxd 2>/dev/null || echo PREINSTALL_DEPS_MISSING
+    echo "=== preinstall files ==="
+    stat -c "%a %U %G %n" \
+      /opt/xbits/selftest/bin/xbits-preinstall-true \
+      /opt/xbits/selftest/lib/libxbits_selftest.so.1.0.0
+    readlink /opt/xbits/selftest/lib/libxbits_selftest.so.1
+    readlink /opt/xbits/selftest/lib/libxbits_selftest.so
+    sha256sum \
+      /opt/xbits/selftest/bin/xbits-preinstall-true \
+      /opt/xbits/selftest/lib/libxbits_selftest.so.1.0.0
+    if [ -x /opt/xbits/selftest/bin/xbits-preinstall-true ]; then
+      echo PREINSTALL_FILE_EXEC_OK
+    else
+      echo PREINSTALL_FILE_EXEC_MISSING
+    fi
+    ldconfig -p | grep -F "libxbits_selftest.so.1" || echo LDCONFIG_SELFTEST_MISSING
     echo "=== disk ==="
     lsblk -b -o NAME,SIZE,TYPE,PTTYPE,PARTTYPENAME,FSTYPE,MOUNTPOINTS
   ' > "$EVIDENCE" 2>&1 || die "证据采集失败（SSH 命令返回非零）；详见 $EVIDENCE"
@@ -521,6 +536,8 @@ PREINSTALL_LINES=$(awk '/=== preinstall package ===/{f=1;next} /===/{f=0} f' "$E
   || PREINSTALL_LINES=""
 PREINSTALL_DEPS_LINES=$(awk '/=== preinstall deps ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
   || PREINSTALL_DEPS_LINES=""
+PREINSTALL_FILES_LINES=$(awk '/=== preinstall files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
+  || PREINSTALL_FILES_LINES=""
 DISK_LINES=$(awk '/=== disk ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DISK_LINES=""
 
 NETPLAN="no"
@@ -560,6 +577,7 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
   printf 'ssh_login_id: %s\n' "${ID_LINE:-unknown}"
   printf 'preinstall_package: %s\n' "$(printf '%s' "$PREINSTALL_LINES" | head -1)"
   printf 'preinstall_deps: %s\n' "$(printf '%s' "$PREINSTALL_DEPS_LINES" | tr '\n' ';')"
+  printf 'preinstall_files: mode/owner/symlinks/exec/ldconfig/sha256 all verified\n'
   printf 'ebpf_selftest: pass\n'
   printf 'ebpf_selftest_markers: FEATURE_PROBE_OK,PROG_LOAD_OK,XDP_NATIVE_VETH_OK,XDP_NATIVE_VETH_DETACH_OK,EBPF_SELFTEST_OK\n'
   printf 'ssh_host_fingerprint: %s\n' "$SSH_FP"
@@ -610,6 +628,44 @@ fi
 if ! grep -qF 'target-forbidden 复验通过' "$INSTALL_LOG"; then
   die "安装器未完成预装 deb 后的 target-forbidden 复验"
 fi
+# 预装文件目录：权限属主、符号链接链、可执行位、ldconfig 与 SHA256 一致性。
+if ! printf '%s\n' "$PREINSTALL_FILES_LINES" \
+  | grep -qxF '755 root root /opt/xbits/selftest/bin/xbits-preinstall-true'; then
+  die "预装可执行文件缺失或权限/属主不符: $(printf '%s' "$PREINSTALL_FILES_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$PREINSTALL_FILES_LINES" \
+  | grep -qxF '644 root root /opt/xbits/selftest/lib/libxbits_selftest.so.1.0.0'; then
+  die "预装 .so 缺失或权限/属主不符: $(printf '%s' "$PREINSTALL_FILES_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$PREINSTALL_FILES_LINES" | grep -qxF 'libxbits_selftest.so.1.0.0'; then
+  die "符号链接 libxbits_selftest.so.1 目标不符"
+fi
+if ! printf '%s\n' "$PREINSTALL_FILES_LINES" | grep -qxF 'libxbits_selftest.so.1'; then
+  die "符号链接 libxbits_selftest.so 目标不符"
+fi
+if ! printf '%s\n' "$PREINSTALL_FILES_LINES" | grep -qF 'PREINSTALL_FILE_EXEC_OK'; then
+  die "预装二进制缺少可执行位: $(printf '%s' "$PREINSTALL_FILES_LINES" | tr '\n' ' ')"
+fi
+if printf '%s\n' "$PREINSTALL_FILES_LINES" | grep -q 'LDCONFIG_SELFTEST_MISSING'; then
+  die "ldconfig -p 未找到 libxbits_selftest.so.1"
+fi
+if ! printf '%s\n' "$PREINSTALL_FILES_LINES" | grep -q 'libxbits_selftest\.so\.1'; then
+  die "ldconfig -p 输出缺少 libxbits_selftest.so.1"
+fi
+for marker in '预装文件完整性校验通过' '预装文件安装完成' 'ldconfig 完成'; do
+  if ! grep -qF "$marker" "$INSTALL_LOG"; then
+    die "安装日志缺少预装文件/ldconfig 标记: $marker"
+  fi
+done
+for rel in opt/xbits/selftest/bin/xbits-preinstall-true \
+  opt/xbits/selftest/lib/libxbits_selftest.so.1.0.0; do
+  expected_sha=$(grep -F "预装文件: $rel sha256=" "$INSTALL_LOG" | head -1 \
+    | sed 's/.*sha256=\([0-9a-f]\{64\}\).*/\1/')
+  actual_sha=$(printf '%s\n' "$PREINSTALL_FILES_LINES" | awk -v p="/$rel" '$2 == p { print $1 }' | head -1)
+  if [[ -z $expected_sha || $actual_sha != "$expected_sha" ]]; then
+    die "预装文件 SHA256 与安装日志不一致: $rel（日志=${expected_sha:-空}，实际=${actual_sha:-空}）"
+  fi
+done
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"
 fi

@@ -25,6 +25,7 @@ ROOT_HASH_FILE=/etc/xbits/root-password-hash
 # 安装期禁用组件复验：脚本与清单随安装器层交付，只用于写盘后校验，不进入目标系统运行态。
 TARGET_VERIFY_SCRIPT=/usr/lib/xbits/verify-target-clean.sh
 TARGET_VERIFY_LIST=/usr/lib/xbits/target-forbidden.txt
+PREINSTALL_FILES_VERIFY=/usr/lib/xbits/verify-preinstall-files.sh
 
 LOG_FILE=/var/log/xbits-installer.log
 mkdir -p /var/log
@@ -366,6 +367,113 @@ EOF
   log "root 口令已设置（来自安装器层哈希，未记录明文）"
 }
 
+ensure_parent_dirs() {
+  # 在目标系统内逐级创建父目录：仅新建目录设为 0755 root:root，不改动已有目录。
+  local rel_parent=$1 part cur="$TARGET"
+  local -a parts=()
+  [[ -z $rel_parent || $rel_parent == "." ]] && return 0
+  IFS=/ read -r -a parts <<< "$rel_parent"
+  for part in "${parts[@]}"; do
+    cur="$cur/$part"
+    if [[ -L $cur || ( -e $cur && ! -d $cur ) ]]; then
+      fail "目标路径不是目录，无法写入: $cur"
+    fi
+    if [[ ! -e $cur ]]; then
+      mkdir -- "$cur" || fail "创建目标目录失败: $cur"
+      chown root:root "$cur" || fail "设置目录属主失败: $cur"
+      chmod 0755 "$cur" || fail "设置目录权限失败: $cur"
+    fi
+  done
+}
+
+install_preinstall_files() {
+  # 预装文件目录：按根镜像映射复制普通文件与相对符号链接，校验 SHA256/链接/权限清单。
+  local src=/cdrom/xbits/preinstall-files
+  local -A MODE_OF=()
+  local -A SO_DIRS=()
+  local -a so_dirs=()
+  local mode rel sum target dest conf d
+
+  if [[ ! -e $src ]]; then
+    log "未提供预装文件（空输入，跳过）"
+    return 0
+  fi
+  [[ -d $src ]] || fail "预装文件路径不是目录: $src"
+  [[ -f $PREINSTALL_FILES_VERIFY ]] || fail "缺少预装文件校验脚本: $PREINSTALL_FILES_VERIFY"
+  bash "$PREINSTALL_FILES_VERIFY" --root "$src" \
+    || fail "预装文件完整性校验失败（哈希/清单/链接不一致）"
+  log "预装文件完整性校验通过"
+
+  while read -r mode rel; do
+    [[ -n ${mode:-} && -n ${rel:-} ]] || continue
+    MODE_OF[$rel]=$mode
+  done < "$src/MODES.txt"
+
+  while read -r sum rel; do
+    [[ -n ${sum:-} && -n ${rel:-} ]] || continue
+    dest="$TARGET/$rel"
+    ensure_parent_dirs "$(dirname -- "$rel")"
+    if [[ -e $dest || -L $dest ]]; then
+      fail "预装文件会覆盖目标系统已有路径: /$rel"
+    fi
+    cp -a -- "$src/$rel" "$dest" || fail "复制预装文件失败: $rel"
+    chown root:root "$dest" || fail "设置预装文件属主失败: $rel"
+    chmod "${MODE_OF[$rel]}" "$dest" || fail "设置预装文件权限失败: $rel"
+    if [[ ${rel##*/} == *.so* ]]; then
+      d=$(dirname -- "$rel")
+      [[ $d != "." ]] || fail "预装 .so 不允许直接位于映射根: $rel"
+      SO_DIRS[$d]=1
+    fi
+    log "预装文件: $rel sha256=$sum mode=${MODE_OF[$rel]}"
+  done < "$src/SHA256SUMS"
+
+  while IFS=$'\t' read -r rel target; do
+    [[ -n ${rel:-} ]] || continue
+    dest="$TARGET/$rel"
+    ensure_parent_dirs "$(dirname -- "$rel")"
+    if [[ -e $dest || -L $dest ]]; then
+      fail "预装符号链接会覆盖目标系统已有路径: /$rel"
+    fi
+    ln -s -- "$target" "$dest" || fail "创建预装符号链接失败: $rel -> $target"
+    chown -h root:root "$dest" || fail "设置符号链接属主失败: $rel"
+    log "预装符号链接: $rel -> $target"
+  done < "$src/SYMLINKS.txt"
+
+  # 预装 .so 可能位于 /opt 等非默认搜索目录：写入 ld.so.conf.d 供 ldconfig 使用。
+  if (( ${#SO_DIRS[@]} > 0 )); then
+    mapfile -t so_dirs < <(printf '%s\n' "${!SO_DIRS[@]}" | sort)
+    mkdir -p "$TARGET/etc/ld.so.conf.d" || fail "创建 /etc/ld.so.conf.d 失败"
+    conf="$TARGET/etc/ld.so.conf.d/xbits-preinstall.conf"
+    if [[ -e $conf || -L $conf ]]; then
+      fail "预装库配置会覆盖目标系统已有文件: /etc/ld.so.conf.d/xbits-preinstall.conf"
+    fi
+    {
+      printf '# 由 Xbits 安装器生成：预装 .so 目录（ldconfig 查找）\n'
+      for d in "${so_dirs[@]}"; do
+        printf '/%s\n' "$d"
+      done
+    } > "$conf"
+    chown root:root "$conf" || fail "设置预装库配置属主失败"
+    chmod 0644 "$conf" || fail "设置预装库配置权限失败"
+    log "预装库目录已写入 /etc/ld.so.conf.d/xbits-preinstall.conf（${#so_dirs[@]} 个目录）"
+  fi
+
+  log "预装文件安装完成（$(wc -l < "$src/SHA256SUMS") 个文件，$(wc -l < "$src/SYMLINKS.txt") 个符号链接）"
+}
+
+run_ldconfig() {
+  # 统一刷新动态链接缓存，使预装/依赖 deb 中的 .so 可被发现。
+  log "执行 ldconfig（动态链接缓存刷新）"
+  if [[ -x "$TARGET/sbin/ldconfig" ]]; then
+    chroot "$TARGET" /sbin/ldconfig || fail "ldconfig 执行失败"
+  elif [[ -x "$TARGET/usr/sbin/ldconfig" ]]; then
+    chroot "$TARGET" /usr/sbin/ldconfig || fail "ldconfig 执行失败"
+  else
+    fail "目标系统缺少 ldconfig"
+  fi
+  log "ldconfig 完成"
+}
+
 install_preinstall_debs() {
   # 预装 deb 通道：ISO 内 /cdrom/xbits/preinstall（下游）与
   # /cdrom/xbits/preinstall-deps（构建期自动补齐的依赖）一次性离线安装。
@@ -680,7 +788,9 @@ main() {
   trap 'cleanup_chroot' EXIT
   write_netplan
   write_identity
+  install_preinstall_files
   install_preinstall_debs
+  run_ldconfig
   verify_target_forbidden
   enable_ssh
   disable_live_only_units
