@@ -107,5 +107,12 @@ sed -i 's#^opt/xbits/neg/lib/libtool\.so\t.*#opt/xbits/neg/lib/libtool.so\t../..
   "$WORK/case_escape/SYMLINKS.txt"
 run_case "symlink_escape" fail "$WORK/case_escape"
 
-printf 'negative_preinstall_files_test: PASS (4 种异常均被拒绝)\n'
-log "负向测试通过：哈希篡改/多文件/缺文件/链接越界均被拒绝"
+# 5) 链接解析到池内但非预装文件集合的路径（例如指向池内目录），必须拒绝。
+cp -a "$POOL" "$WORK/case_nonfile"
+ln -sfn ../../.. "$WORK/case_nonfile/opt/xbits/neg/lib/libtool.so"
+sed -i 's#^opt/xbits/neg/lib/libtool\.so\t.*#opt/xbits/neg/lib/libtool.so\t../../..#' \
+  "$WORK/case_nonfile/SYMLINKS.txt"
+run_case "symlink_to_nonfile" fail "$WORK/case_nonfile"
+
+printf 'negative_preinstall_files_test: PASS (5 种异常均被拒绝)\n'
+log "负向测试通过：哈希篡改/多文件/缺文件/链接越界/链接指向非预装路径均被拒绝"

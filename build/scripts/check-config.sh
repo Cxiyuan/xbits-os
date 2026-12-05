@@ -700,11 +700,15 @@ check_preinstall_and_selftest() {
   [[ -f $prepare_files_script ]] || fail "缺少 prepare-preinstall-files.sh"
   [[ -f $verify_files_script ]] || fail "缺少 verify-preinstall-files.sh"
   [[ -f $negative_files_script ]] || fail "缺少 negative-preinstall-files-test.sh"
-  for needle in 'SHA256SUMS' 'SYMLINKS.txt' 'MODES.txt' 'realpath' 'safe_rel'; do
+  for needle in 'SHA256SUMS' 'SYMLINKS.txt' 'MODES.txt' 'realpath' 'safe_rel' \
+    'manifest_files' '预装文件集合'; do
     if ! grep -qF "$needle" "$verify_files_script"; then
       fail "verify-preinstall-files.sh 缺少 '$needle'"
     fi
   done
+  if ! grep -qF 'symlink_to_nonfile' "$negative_files_script"; then
+    fail "negative-preinstall-files-test.sh 缺少“链接目标非预装文件”用例"
+  fi
 
   for needle in 'preinstall-deps' '集合与 SHA256SUMS' 'MANIFEST.txt' \
     'verify-target-clean.sh' 'preinstall-files' 'verify-preinstall-files.sh'; do
