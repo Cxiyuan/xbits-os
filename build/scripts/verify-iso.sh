@@ -206,6 +206,36 @@ else
   printf '预装文件目录: 无（空输入）\n'
 fi
 
+# Docker 镜像 bundle：ISO /docker_images 必须含 compose 与至少一个 tar；目标层不携带 bundle。
+DOCKER_TMP="$TMP_DIR/docker_images"
+if xorriso -osirrox on -indev "$ISO_PATH" -extract /docker_images "$DOCKER_TMP" \
+  >/dev/null 2>&1; then
+  [[ -f "$DOCKER_TMP/docker-compose.yaml" ]] || die "ISO docker_images 缺少 docker-compose.yaml"
+  [[ -f "$DOCKER_TMP/SHA256SUMS" ]] || die "ISO docker_images 缺少 SHA256SUMS"
+  if ! sha_out=$(cd "$DOCKER_TMP" && sha256sum -c SHA256SUMS 2>&1); then
+    printf '%s\n' "$sha_out" >&2
+    die "ISO docker_images 镜像包 SHA256 校验失败"
+  fi
+  TAR_COUNT=$(find "$DOCKER_TMP" -maxdepth 1 -type f -name '*.tar' | wc -l)
+  (( TAR_COUNT > 0 )) || die "ISO docker_images 没有任何 *.tar 镜像包"
+  UNEXPECTED=$(find "$DOCKER_TMP" -maxdepth 1 -type f \
+    ! -name 'docker-compose.yaml' ! -name 'SHA256SUMS' ! -name '*.tar' -printf '%f\n') \
+    || UNEXPECTED=""
+  [[ -z $UNEXPECTED ]] || die "ISO docker_images 含非预期文件: $UNEXPECTED"
+  DOCKER_MANIFEST_NAMES=$(awk '{ print $2 }' "$DOCKER_TMP/SHA256SUMS" | sort)
+  DOCKER_ACTUAL_NAMES=$(find "$DOCKER_TMP" -maxdepth 1 -type f \
+    ! -name 'SHA256SUMS' -printf '%f\n' | sort)
+  [[ $DOCKER_MANIFEST_NAMES == "$DOCKER_ACTUAL_NAMES" ]] \
+    || die "ISO docker_images 文件集合与 SHA256SUMS 不一致"
+  printf 'Docker 镜像 bundle: %s 个 tar + compose（SHA256 与集合一致）\n' "$TAR_COUNT"
+else
+  printf 'Docker 镜像 bundle: 无（空输入）\n'
+fi
+if grep -qF 'squashfs-root/docker_images' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层包含 docker_images（应只在 ISO，安装器复制到 /var/lib/xbits）"
+fi
+
+
 KERNEL_BYTES=$(stat -c %s "$TMP_DIR/vmlinuz")
 if (( KERNEL_BYTES < 1048576 )); then
   die "内核镜像异常偏小: $KERNEL_BYTES 字节"
@@ -238,6 +268,21 @@ printf 'SSH host key: 目标系统层未包含任何 host key\n'
 if grep -qE '(^|/)etc/xbits/root-password-hash' "$TMP_DIR/squashfs.list"; then
   die "目标系统层包含 root 口令哈希（应只存在于安装器层）"
 fi
+
+# Docker 首启导入服务与 docker CLI 必须随目标层交付并启用。
+for artifact in \
+  'usr/lib/xbits/docker-import.sh' \
+  'etc/systemd/system/xbits-docker-import.service' \
+  'etc/systemd/system/multi-user.target.wants/xbits-docker-import.service' \
+  'etc/systemd/system/multi-user.target.wants/docker.service'; do
+  if ! grep -qF "squashfs-root/$artifact" "$TMP_DIR/squashfs.list"; then
+    die "目标系统层缺少 Docker 首启导入/服务文件: /$artifact"
+  fi
+done
+if ! grep -qE '(^|/)usr/bin/docker$' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层缺少 docker CLI（/usr/bin/docker）"
+fi
+
 
 # eBPF/XDP 自测对象必须随目标系统交付，且为 eBPF ELF；bpftool 必须存在。
 if ! grep -qE '(^|/)usr/lib/xbits/selftest/xdp_min\.o$' "$TMP_DIR/squashfs.list"; then

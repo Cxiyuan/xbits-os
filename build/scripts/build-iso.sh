@@ -256,6 +256,70 @@ if (( ${#VIOLATIONS[@]} > 0 )); then
 fi
 log "禁止清单校验通过: ${#REMOVE_PKGS[@]} 项均不存在"
 
+# Docker 官方 apt 仓库：导入并校验 GPG 指纹，安装钉死版本（docker-ce/cli/containerd/compose）。
+log "安装 Docker（官方 apt 仓库，GPG 验签，版本钉死）"
+DOCKER_KEY_URL="https://download.docker.com/linux/ubuntu/gpg"
+DOCKER_KEY_FP="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+DOCKER_TMP=$(mktemp -d)
+GNUPG_HOME="$DOCKER_TMP/gnupg"
+mkdir -m 0700 "$GNUPG_HOME"
+curl -fsSL --retry 3 "$DOCKER_KEY_URL" -o "$DOCKER_TMP/docker.asc" \
+  || die "下载 Docker GPG key 失败: $DOCKER_KEY_URL"
+GNUPGHOME="$GNUPG_HOME" gpg --batch --import "$DOCKER_TMP/docker.asc" \
+  || die "导入 Docker GPG key 失败"
+ACTUAL_FP=$(GNUPGHOME="$GNUPG_HOME" gpg --with-colons --fingerprint \
+  | awk -F: '/^fpr:/{ print $10; exit }')
+[[ $ACTUAL_FP == "$DOCKER_KEY_FP" ]] \
+  || die "Docker GPG key 指纹不符（期望 $DOCKER_KEY_FP，实际 ${ACTUAL_FP:-空}）"
+GNUPGHOME="$GNUPG_HOME" gpg --batch --dearmor \
+  --output "$ROOTFS/usr/share/keyrings/docker-archive-keyring.gpg" "$DOCKER_TMP/docker.asc" \
+  || die "Docker GPG key 转换为 keyring 失败"
+chmod 0644 "$ROOTFS/usr/share/keyrings/docker-archive-keyring.gpg"
+chown root:root "$ROOTFS/usr/share/keyrings/docker-archive-keyring.gpg"
+cat > "$ROOTFS/etc/apt/sources.list.d/docker.list" <<EOF
+deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $UBUNTU_CODENAME stable
+EOF
+chmod 0644 "$ROOTFS/etc/apt/sources.list.d/docker.list"
+
+DOCKER_PKGS=()
+while IFS= read -r line; do
+  line=${line%%#*}
+  line=${line%"${line##*[![:space:]]}"}
+  [[ -z $line || $line == [[:space:]]* ]] && continue
+  [[ $line == *=* ]] || die "docker-packages 行格式非法（应为 pkg=version）: $line"
+  DOCKER_PKGS+=("$line")
+done < "$CONFIG_DIR/docker-packages.txt"
+(( ${#DOCKER_PKGS[@]} > 0 )) || die "docker-packages.txt 为空"
+chroot "$ROOTFS" apt-get update || die "添加 Docker 仓库后 apt-get update 失败"
+chroot "$ROOTFS" apt-get install -y --no-install-recommends "${DOCKER_PKGS[@]}" \
+  || die "安装钉死版本 Docker 包失败（仓库可能已移除该版本）"
+chroot "$ROOTFS" apt-get check || die "Docker 安装后 apt-get check 失败"
+chroot "$ROOTFS" systemctl enable docker.service \
+  || die "启用 docker.service 失败"
+# 静态网络下 systemd-networkd-wait-online 会被 network-online.target 拉起并误报失败；
+# 本底座用静态 IP，不依赖 wait-online，Docker 就绪由导入脚本轮询 docker info。
+# 直接 mask，避免把“static 网络”误判为 offline（SSH/IP/DNS 断言仍验证网络真实可用）。
+if [[ -f "$ROOTFS/usr/lib/systemd/system/systemd-networkd-wait-online.service" \
+  || -f "$ROOTFS/lib/systemd/system/systemd-networkd-wait-online.service" ]]; then
+  chroot "$ROOTFS" systemctl mask systemd-networkd-wait-online.service \
+    || die "mask systemd-networkd-wait-online.service 失败"
+fi
+chroot "$ROOTFS" dpkg-query -W -f='${Package} ${Version}\n' \
+  docker-ce docker-ce-cli containerd.io docker-compose-plugin \
+  > "$OUT_DIR/docker-packages-report.txt"
+# Docker 所需内核模块与桥接 sysctl（业务需要优先；与裁剪清单无冲突）。
+printf 'overlay\nbr_netfilter\n' > "$ROOTFS/etc/modules-load.d/xbits-docker.conf"
+mkdir -p "$ROOTFS/etc/sysctl.d"
+cat > "$ROOTFS/etc/sysctl.d/99-xbits-docker.conf" <<'EOF'
+# Docker bridge 网络所需 sysctl（Xbits 构建期生成）
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward = 1
+EOF
+rm -rf "$DOCKER_TMP"
+log "Docker 安装完成（$(awk '{ print $1 "=" $2 }' "$OUT_DIR/docker-packages-report.txt" | tr '\n' ' ')）"
+
+
 # 预装 deb 依赖闭包：在目标 rootfs 状态上解析 Depends/Pre-Depends/Recommends，
 # 从官方 26.04 归档下载缺失依赖，并用本地池做离线模拟安装确认。
 # 依赖池只进入 ISO（/xbits/preinstall-deps），不写入目标 rootfs。
@@ -468,6 +532,49 @@ PREINSTALL_FILES_SYMLINKS=$(awk -F': ' '/^symlinks:/{ print $2 }' "$PREINSTALL_F
 PREINSTALL_FILES_BYTES=$(awk -F': ' '/^bytes:/{ print $2 }' "$PREINSTALL_FILES_REPORT")
 log "预装文件: $PREINSTALL_FILES_COUNT 个，符号链接 $PREINSTALL_FILES_SYMLINKS 个，共 $PREINSTALL_FILES_BYTES 字节（体积仅记录）"
 
+# 首启 Docker 镜像导入服务：脚本+unit 写入目标层并启用（安装器只复制 bundle，不执行）。
+install -d -m 0755 "$ROOTFS/usr/lib/xbits"
+install -m 0755 "$CONFIG_DIR/docker-import.sh" "$ROOTFS/usr/lib/xbits/docker-import.sh"
+install -m 0644 "$CONFIG_DIR/xbits-docker-import.service" \
+  "$ROOTFS/etc/systemd/system/xbits-docker-import.service"
+install -d -m 0755 "$ROOTFS/etc/systemd/system/multi-user.target.wants"
+ln -sfn /etc/systemd/system/xbits-docker-import.service \
+  "$ROOTFS/etc/systemd/system/multi-user.target.wants/xbits-docker-import.service"
+
+# Docker 镜像 bundle：ISO /docker_images/（compose + *.tar），仅复制不执行。
+DOCKER_IMAGES_SRC="$PROJECT_DIR/docker_images"
+DOCKER_IMAGES_ISO="$ISOROOT/docker_images"
+DOCKER_IMAGE_COUNT=0
+DOCKER_IMAGE_BYTES=0
+DOCKER_COMPOSE="$DOCKER_IMAGES_SRC/docker-compose.yaml"
+mapfile -t DOCKER_TARS < <(find "$DOCKER_IMAGES_SRC" -maxdepth 1 -type f -name '*.tar' | sort)
+while IFS= read -r -d '' entry; do
+  rel=${entry#"$DOCKER_IMAGES_SRC"/}
+  case $rel in
+    README.md|.gitkeep|.gitignore) continue ;;
+    docker-compose.yaml|*.tar) ;;
+    *) die "docker_images 含不支持的文件/子目录: $rel（只允许 docker-compose.yaml 与顶层 *.tar）" ;;
+  esac
+  [[ -f $entry && ! -L $entry ]] || die "docker_images 含符号链接/特殊文件: $rel"
+done < <(find "$DOCKER_IMAGES_SRC" -mindepth 1 -maxdepth 1 -print0)
+if (( ${#DOCKER_TARS[@]} > 0 )); then
+  [[ -f $DOCKER_COMPOSE ]] || die "docker_images 有镜像 tar 但缺少 docker-compose.yaml"
+  mkdir -p "$DOCKER_IMAGES_ISO"
+  cp -a -- "$DOCKER_COMPOSE" "$DOCKER_IMAGES_ISO/docker-compose.yaml"
+  for tar in "${DOCKER_TARS[@]}"; do
+    cp -a -- "$tar" "$DOCKER_IMAGES_ISO/${tar##*/}"
+    DOCKER_IMAGE_BYTES=$(( DOCKER_IMAGE_BYTES + $(stat -c %s "$tar") ))
+    DOCKER_IMAGE_COUNT=$(( DOCKER_IMAGE_COUNT + 1 ))
+  done
+  ( cd "$DOCKER_IMAGES_ISO" && sha256sum docker-compose.yaml *.tar > SHA256SUMS )
+  log "Docker 镜像 bundle: $DOCKER_IMAGE_COUNT 个 tar + compose，共 $DOCKER_IMAGE_BYTES 字节（体积仅记录）"
+elif [[ -f $DOCKER_COMPOSE ]]; then
+  die "docker_images 有 docker-compose.yaml 但没有任何 *.tar 镜像包"
+else
+  log "Docker 镜像 bundle: 无（空输入，跳过）"
+fi
+
+
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
 mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
   -noappend \
@@ -566,6 +673,8 @@ printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
   printf 'preinstall_files: %s\n' "$PREINSTALL_FILES_COUNT"
   printf 'preinstall_file_symlinks: %s\n' "$PREINSTALL_FILES_SYMLINKS"
   printf 'preinstall_files_bytes: %s\n' "$PREINSTALL_FILES_BYTES"
+  printf 'docker_images: %s\n' "$DOCKER_IMAGE_COUNT"
+  printf 'docker_image_bytes: %s\n' "$DOCKER_IMAGE_BYTES"
 } > "$OUT_DIR/iso-size.txt"
 
 BUILD_END=$(date -u +%s)

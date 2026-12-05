@@ -568,6 +568,34 @@ install_preinstall_debs() {
   log "预装 deb 安装完成（${#all_debs[@]} 个，全部已配置）"
 }
 
+install_docker_bundle() {
+  # Docker 镜像 bundle：ISO /docker_images -> 目标 /var/lib/xbits/docker-bundle。
+  # 只复制，不执行 docker；首启由 xbits-docker-import.service 处理。
+  local src=/cdrom/docker_images
+  local dest=/var/lib/xbits/docker-bundle
+  local -a tars=()
+
+  if [[ ! -e $src ]]; then
+    log "未提供 Docker 镜像 bundle（空输入，跳过）"
+    return 0
+  fi
+  [[ -d $src ]] || fail "Docker 镜像路径不是目录: $src"
+  [[ -f "$src/docker-compose.yaml" ]] || fail "Docker bundle 缺少 docker-compose.yaml"
+  mapfile -t tars < <(find "$src" -maxdepth 1 -type f -name '*.tar' -print | sort)
+  (( ${#tars[@]} > 0 )) || fail "Docker bundle 没有 *.tar 镜像包"
+
+  if [[ -e "$TARGET$dest" || -L "$TARGET$dest" ]]; then
+    fail "Docker bundle 目标已存在，拒绝覆盖: $dest"
+  fi
+  install -d -m 0755 "$TARGET$(dirname -- "$dest")" \
+    || fail "创建 /var/lib/xbits 失败"
+  cp -a -- "$src" "$TARGET$dest" || fail "复制 Docker 镜像 bundle 失败"
+  chown -R root:root "$TARGET$dest" || fail "设置 Docker bundle 属主失败"
+  [[ -r "$TARGET$dest/docker-compose.yaml" ]] \
+    || fail "Docker compose 复制后不可读"
+  log "Docker 镜像 bundle 已复制: $dest（${#tars[@]} 个 tar + compose，仅复制不执行）"
+}
+
 verify_target_forbidden() {
   # AUD-P3-05：预装 deb 安装后再做一次 target-forbidden 包/路径复验。
   # 只使用禁用清单检查，不套用监听端口策略（下游抓包程序可自行监听端口）。
@@ -791,6 +819,7 @@ main() {
   install_preinstall_files
   install_preinstall_debs
   run_ldconfig
+  install_docker_bundle
   verify_target_forbidden
   enable_ssh
   disable_live_only_units

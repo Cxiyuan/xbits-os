@@ -667,10 +667,10 @@ check_preinstall_and_selftest() {
   fi
   # 安装顺序：预装文件 -> 预装 deb -> ldconfig -> target-forbidden 复验。
   mapfile -t install_order < <(
-    grep -nE '^  (install_preinstall_files|install_preinstall_debs|run_ldconfig|verify_target_forbidden)$' \
+    grep -nE '^  (install_preinstall_files|install_preinstall_debs|run_ldconfig|install_docker_bundle|verify_target_forbidden)$' \
       "$installer" | sed 's/^[0-9]*:[[:space:]]*//'
   )
-  if [[ ${install_order[*]} != "install_preinstall_files install_preinstall_debs run_ldconfig verify_target_forbidden" ]]; then
+  if [[ ${install_order[*]} != "install_preinstall_files install_preinstall_debs run_ldconfig install_docker_bundle verify_target_forbidden" ]]; then
     fail "installer.sh 安装顺序错误: ${install_order[*]}"
   fi
   for needle in '/usr/lib/xbits/verify-target-clean.sh' '/usr/lib/xbits/target-forbidden.txt' \
@@ -743,6 +743,123 @@ check_preinstall_and_selftest() {
   info "preinstall/eBPF/firmware: 依赖解析、离线模拟、负向测试、复验、预装文件与 veth native 断言齐备"
 }
 
+check_docker_channel() {
+  local images_dir="$PROJECT_DIR/docker_images"
+  local pkg_file="$CONFIG_DIR/docker-packages.txt"
+  local unit="$CONFIG_DIR/xbits-docker-import.service"
+  local script="$CONFIG_DIR/docker-import.sh"
+  local installer="$CONFIG_DIR/installer.sh"
+  local build_iso="$SCRIPT_DIR/build-iso.sh"
+  local verify_iso="$SCRIPT_DIR/verify-iso.sh"
+  local qemu="$SCRIPT_DIR/qemu-install-login.sh"
+  local workflow="$REPO_DIR/.github/workflows/os-base-iso.yml"
+  local line count=0 has_compose=0 MARKER_LINE="" RM_LINE=""
+
+  [[ -d $images_dir ]] || fail "缺少 Docker 镜像目录: build/docker_images"
+  [[ -f "$images_dir/README.md" ]] || fail "缺少 Docker 镜像目录说明"
+  if [[ -e "$images_dir/.gitignore" ]]; then
+    fail "docker_images 不得用 .gitignore 忽略镜像 tar"
+  fi
+  for line in "$images_dir"/*.tar; do
+    [[ -f $line ]] || continue
+    count=$((count + 1))
+  done
+  [[ -f "$images_dir/docker-compose.yaml" ]] && has_compose=1
+  if (( count == 0 && has_compose == 1 )); then
+    fail "docker_images 有 compose 但没有 tar 镜像包"
+  fi
+  if (( count > 0 && has_compose == 0 )); then
+    fail "docker_images 有 tar 但缺少 docker-compose.yaml"
+  fi
+  info "docker_images: ${count} 个仓库内 tar（CI 会额外生成合成镜像）"
+
+  [[ -f $pkg_file ]] || fail "缺少 docker-packages.txt"
+  for line in docker-ce docker-ce-cli containerd.io docker-compose-plugin; do
+    if ! grep -qE "^${line}=" "$pkg_file"; then
+      fail "docker-packages.txt 缺少钉死版本: $line"
+    fi
+  done
+  if ! grep -qE '~ubuntu\.26\.04~resolute' "$pkg_file"; then
+    fail "docker-packages.txt 版本未钉到 resolute（~ubuntu.26.04~resolute）"
+  fi
+
+  [[ -f $unit ]] || fail "缺少 xbits-docker-import.service"
+  for needle in 'After=docker.service' \
+    'ConditionPathExists=/var/lib/xbits/docker-bundle/docker-compose.yaml' \
+    'ConditionPathExists=!/var/lib/xbits/docker-import.done' \
+    'ExecStart=/usr/lib/xbits/docker-import.sh' 'WantedBy=multi-user.target'; do
+    if ! grep -qF -- "$needle" "$unit"; then
+      fail "xbits-docker-import.service 缺少 '$needle'"
+    fi
+  done
+  [[ -f $script ]] || fail "缺少 docker-import.sh"
+  for needle in 'docker info' 'docker load -i' 'docker-compose.yaml' \
+    '/var/lib/xbits/docker-import.done' 'SHA256SUMS' 'sha256sum -c' \
+    'docker images --format' 'touch "$MARKER"' 'rm -f --'; do
+    if ! grep -qF -- "$needle" "$script"; then
+      fail "docker-import.sh 缺少 '$needle'"
+    fi
+  done
+  # P2：marker 必须在删除 tar 之前写入（失败可重试）。
+  MARKER_LINE=$(grep -n 'touch "\$MARKER"' "$script" | head -1 | cut -d: -f1)
+  RM_LINE=$(grep -n 'rm -f -- "\$tar"' "$script" | head -1 | cut -d: -f1)
+  if [[ -z $MARKER_LINE || -z $RM_LINE ]] || (( MARKER_LINE >= RM_LINE )); then
+    fail "docker-import.sh 顺序错误：必须先写 marker 再删除 tar（marker=$MARKER_LINE rm=$RM_LINE）"
+  fi
+  if grep -qF 'docker compose up' "$script"; then
+    fail "docker-import.sh 不得执行 docker compose up（只 load 镜像）"
+  fi
+
+  for needle in 'install_docker_bundle' '/var/lib/xbits/docker-bundle' '/cdrom/docker_images'; do
+    if ! grep -qF -- "$needle" "$installer"; then
+      fail "installer.sh 缺少 Docker bundle 复制逻辑: '$needle'"
+    fi
+  done
+  if grep -qF 'docker load' "$installer"; then
+    fail "安装器不得执行 docker load（首启服务负责）"
+  fi
+
+  for needle in 'download.docker.com/linux/ubuntu' \
+    '9DC858229FC7DD38854AE2D88D81803C0EBFCD88' 'docker-packages.txt' \
+    'docker_images' 'xbits-docker-import.service' 'docker-import.sh' \
+    'sha256sum docker-compose.yaml'; do
+    if ! grep -qF -- "$needle" "$build_iso"; then
+      fail "build-iso.sh 缺少 Docker 构建/打包逻辑: '$needle'"
+    fi
+  done
+
+  for needle in 'docker_images' 'docker-import' 'docker.service' \
+    'SHA256SUMS' 'sha256sum -c' 'DOCKER_MANIFEST_NAMES'; do
+    if ! grep -qF -- "$needle" "$verify_iso"; then
+      fail "verify-iso.sh 缺少 Docker 产物断言: '$needle'"
+    fi
+  done
+  for needle in 'DOCKER_LINES' 'tar_count=0' 'xbits-docker-selftest' 'docker-import.done'; do
+    if ! grep -qF -- "$needle" "$qemu"; then
+      fail "qemu-install-login.sh 缺少 Docker 首启断言: '$needle'"
+    fi
+  done
+  if ! grep -qF 'docker build -t' "$workflow" || ! grep -qF 'docker save' "$workflow"; then
+    fail "工作流缺少合成 Docker 镜像生成步骤"
+  fi
+  if ! grep -qF 'negative-docker-import-test.sh' "$workflow"; then
+    fail "工作流缺少 Docker 导入失败保留 tar 的负向测试"
+  fi
+  [[ -f "$SCRIPT_DIR/negative-docker-import-test.sh" ]] \
+    || fail "缺少 negative-docker-import-test.sh"
+  if ! grep -qF 'gnupg' "$workflow"; then
+    fail "工作流构建依赖缺少 gnupg（Docker key 验签）"
+  fi
+
+  if ! grep -qE '^keep[[:space:]]+br_netfilter' "$CONFIG_DIR/kernel-modules.txt"; then
+    fail "kernel-modules 缺少 keep br_netfilter（Docker 网络）"
+  fi
+  if ! grep -q 'CONFIG_BRIDGE_NETFILTER' "$CONFIG_DIR/kernel-capabilities.tsv"; then
+    fail "kernel-capabilities.tsv 缺少 CONFIG_BRIDGE_NETFILTER"
+  fi
+  info "Docker: 官方仓库/GPG 指纹/钉死版本/首启导入/清理与断言齐备"
+}
+
 check_scripts() {
   local script hit pattern rc scan_tmp scan_file
   local -a scan_files=()
@@ -804,6 +921,7 @@ check_listen_ports
 check_file_endings
 check_installer_layer
 check_preinstall_and_selftest
+check_docker_channel
 check_scripts
 
 if (( FAILURES > 0 )); then

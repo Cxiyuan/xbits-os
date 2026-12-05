@@ -140,7 +140,8 @@ jobs:
             llvm \
             linux-libc-dev \
             dpkg-dev \
-            gcc
+            gcc \
+            gnupg
 
       - name: 安装目标发行版 debootstrap 与密钥环
         # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
@@ -178,6 +179,30 @@ jobs:
           ln -sfn libxbits_selftest.so.1 "$base/lib/libxbits_selftest.so"
           find "$base" -type f -o -type l | sort
 
+      - name: 生成合成 Docker 镜像（docker build/save）
+        # 仅 CI 工作区生成：验证 docker_images -> 首启 docker load -> 清理 tar 通道。
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          mkdir -p "$work/ctx"
+          cat > "$work/ctx/Dockerfile" <<'EOF'
+          FROM scratch
+          COPY marker.txt /marker.txt
+          EOF
+          printf 'xbits-docker-selftest-ok\n' > "$work/ctx/marker.txt"
+          docker build -t xbits-docker-selftest:1.0 "$work/ctx"
+          mkdir -p build/docker_images
+          docker save -o build/docker_images/xbits-docker-selftest_1.0.tar \
+            xbits-docker-selftest:1.0
+          cat > build/docker_images/docker-compose.yaml <<'EOF'
+          services:
+            selftest:
+              image: xbits-docker-selftest:1.0
+              command: ["/marker.txt"]
+          EOF
+          docker image inspect xbits-docker-selftest:1.0 --format '{{.Id}}'
+          ls -l build/docker_images
+
       - name: 构建并校验 ISO
         # 主日志落盘并随 artifact 上传，便于失败时定位具体步骤（run 日志会过期）。
         run: |
@@ -204,6 +229,11 @@ jobs:
           bash build/scripts/negative-preinstall-files-test.sh \
             --out-dir "$GITHUB_WORKSPACE/out" \
             --forbidden-list build/config/target-forbidden.txt
+
+      - name: 负向测试：Docker 导入失败必须保留 tar（load/校验/marker/SHA）
+        run: |
+          bash build/scripts/negative-docker-import-test.sh \
+            --out-dir "$GITHUB_WORKSPACE/out"
 
       - name: 汇总构建结果
         if: always()
@@ -253,6 +283,22 @@ jobs:
               echo "## 预装文件校验负向测试"
               echo '```'
               cat out/negative-preinstall-files-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/docker-packages-report.txt ]; then
+            {
+              echo "## Docker 版本（钉死）"
+              echo '```'
+              cat out/docker-packages-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/negative-docker-import-report.txt ]; then
+            {
+              echo "## Docker 导入失败保留 tar 负向测试"
+              echo '```'
+              cat out/negative-docker-import-report.txt
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi

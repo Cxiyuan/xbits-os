@@ -424,6 +424,32 @@ for marker in FEATURE_PROBE_OK PROG_LOAD_OK XDP_NATIVE_VETH_OK \
   fi
 done
 log "eBPF/XDP 自测通过（veth native XDP 挂载/卸载为验收项；lo generic 仅信息项）"
+# 等待首启 Docker 镜像导入完成（成功标记）；失败时输出服务日志作为证据。
+log "等待首启 Docker 镜像导入（最多 300s）"
+IMPORT_OK="no"
+for _ in $(seq 1 60); do
+  if sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
+      -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
+      -o PreferredAuthentications=password \
+      "root@127.0.0.1" 'test -f /var/lib/xbits/docker-import.done'; then
+    IMPORT_OK="yes"
+    break
+  fi
+  sleep 5
+done
+if [[ $IMPORT_OK != "yes" ]]; then
+  log "Docker 导入未完成，采集服务日志："
+  sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    -o PreferredAuthentications=password \
+    "root@127.0.0.1" \
+    'systemctl status xbits-docker-import --no-pager -l || echo IMPORT_STATUS_UNAVAILABLE; journalctl -u xbits-docker-import --no-pager -n 120 || echo IMPORT_JOURNAL_UNAVAILABLE; journalctl -u docker --no-pager -n 80 || echo DOCKER_JOURNAL_UNAVAILABLE' \
+    >&2 2>/dev/null || :
+  die "首启 Docker 镜像导入失败（标记 /var/lib/xbits/docker-import.done 未出现）"
+fi
+log "首启 Docker 镜像导入完成"
+
+
 
 sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
   -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
@@ -479,6 +505,18 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     cat /etc/hostname
     echo "=== id ==="
     id
+    echo "=== docker ==="
+    docker info --format "{{.ServerVersion}}" || echo DOCKER_INFO_FAILED
+    docker images --format "{{.Repository}}:{{.Tag}}" || echo DOCKER_IMAGES_FAILED
+    docker compose version || echo DOCKER_COMPOSE_FAILED
+    systemctl is-enabled docker.service || echo DOCKER_SERVICE_NOT_ENABLED
+    systemctl is-enabled xbits-docker-import.service || echo IMPORT_SERVICE_NOT_ENABLED
+    systemctl show -p Result --value xbits-docker-import.service || echo IMPORT_RESULT_MISSING
+    if [ -f /var/lib/xbits/docker-bundle/docker-compose.yaml ]; then echo COMPOSE_PRESENT; else echo COMPOSE_MISSING; fi
+    if [ -f /var/lib/xbits/docker-import.done ]; then echo IMPORT_MARKER_PRESENT; else echo IMPORT_MARKER_MISSING; fi
+    echo "tar_count=$(find /var/lib/xbits/docker-bundle -maxdepth 1 -type f -name '*.tar' | wc -l)"
+    ls -l /var/lib/xbits/docker-bundle || echo BUNDLE_MISSING
+
     echo "=== preinstall package ==="
     dpkg-query -W -f="\${Package} \${Version} \${Status}\n" xbits-preinstall-selftest 2>/dev/null || echo PREINSTALL_PKG_MISSING
     if [ -f /usr/share/xbits-preinstall-selftest/marker.txt ]; then
@@ -532,6 +570,7 @@ RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n
   || RESOLV_LINE=""
 DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DNS_LINE=""
 ID_LINE=$(awk '/=== id ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ID_LINE=""
+DOCKER_LINES=$(awk '/=== docker ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DOCKER_LINES=""
 PREINSTALL_LINES=$(awk '/=== preinstall package ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
   || PREINSTALL_LINES=""
 PREINSTALL_DEPS_LINES=$(awk '/=== preinstall deps ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
@@ -578,6 +617,8 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
   printf 'preinstall_package: %s\n' "$(printf '%s' "$PREINSTALL_LINES" | head -1)"
   printf 'preinstall_deps: %s\n' "$(printf '%s' "$PREINSTALL_DEPS_LINES" | tr '\n' ';')"
   printf 'preinstall_files: mode/owner/symlinks/exec/ldconfig/sha256 all verified\n'
+  printf 'docker_import: images loaded, tar removed, compose kept, marker present\n'
+  printf 'docker_server: %s\n' "$(printf '%s\n' "$DOCKER_LINES" | head -1)"
   printf 'ebpf_selftest: pass\n'
   printf 'ebpf_selftest_markers: FEATURE_PROBE_OK,PROG_LOAD_OK,XDP_NATIVE_VETH_OK,XDP_NATIVE_VETH_DETACH_OK,EBPF_SELFTEST_OK\n'
   printf 'ssh_host_fingerprint: %s\n' "$SSH_FP"
@@ -666,6 +707,37 @@ for rel in opt/xbits/selftest/bin/xbits-preinstall-true \
     die "预装文件 SHA256 与安装日志不一致: $rel（日志=${expected_sha:-空}，实际=${actual_sha:-空}）"
   fi
 done
+if ! grep -qF 'Docker 镜像 bundle 已复制' "$INSTALL_LOG"; then
+  die "安装器未复制 Docker 镜像 bundle 到目标系统"
+fi
+if printf '%s\n' "$DOCKER_LINES" | grep -q 'DOCKER_INFO_FAILED'; then
+  die "dockerd 不可用（docker info 失败）"
+fi
+if ! printf '%s\n' "$DOCKER_LINES" | grep -qE '^[0-9]+\.[0-9]+'; then
+  die "docker server 版本输出异常: $(printf '%s' "$DOCKER_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$DOCKER_LINES" | grep -qx 'xbits-docker-selftest:1.0'; then
+  die "首启导入未 load 合成测试镜像 xbits-docker-selftest:1.0"
+fi
+if printf '%s\n' "$DOCKER_LINES" | grep -q 'DOCKER_COMPOSE_FAILED'; then
+  die "docker compose 插件不可用"
+fi
+if (( $(printf '%s\n' "$DOCKER_LINES" | grep -c '^enabled$') < 2 )); then
+  die "docker.service 或 xbits-docker-import.service 未启用: $(printf '%s' "$DOCKER_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$DOCKER_LINES" | grep -qx 'success'; then
+  die "xbits-docker-import.service 结果不是 success"
+fi
+if ! printf '%s\n' "$DOCKER_LINES" | grep -qx 'COMPOSE_PRESENT'; then
+  die "Docker compose 未保留在 /var/lib/xbits/docker-bundle"
+fi
+if ! printf '%s\n' "$DOCKER_LINES" | grep -qx 'IMPORT_MARKER_PRESENT'; then
+  die "缺少 Docker 导入成功标记"
+fi
+if ! printf '%s\n' "$DOCKER_LINES" | grep -qx 'tar_count=0'; then
+  die "导入成功后镜像 tar 未被删除: $(printf '%s' "$DOCKER_LINES" | tr '\n' ' ')"
+fi
+
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"
 fi
