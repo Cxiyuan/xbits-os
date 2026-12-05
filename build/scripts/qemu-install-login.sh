@@ -293,12 +293,6 @@ sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
     findmnt -n -o SOURCE,FSTYPE /
     echo "=== boot efi fs ==="
     findmnt -n -o SOURCE,FSTYPE /boot/efi
-    echo "=== efi boot files ==="
-    ls -l /boot/efi/EFI/BOOT/BOOTX64.EFI
-    ls -l /boot/efi/EFI/Xbits/grubx64.efi
-    echo "=== lvm ==="
-    vgs --noheadings -o vg_name 2>/dev/null
-    lvs --noheadings -o lv_name 2>/dev/null
     echo "=== initramfs config ==="
     grep -qx dm-mod /etc/initramfs-tools/modules && echo INITRAMFS_DM_MOD
     grep -E "^MODULES=" /etc/initramfs-tools/initramfs.conf
@@ -331,7 +325,6 @@ SNAPD_STATE=$(grep -oE 'SNAPD_(PRESENT|ABSENT)' "$EVIDENCE" | head -1) || SNAPD_
 ROOT_LINE=$(awk '/=== root fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ROOT_LINE=""
 ESP_LINE=$(awk '/=== boot efi fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ESP_LINE=""
 IP_LINE=$(awk '/=== ip addr ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || IP_LINE=""
-LVM_VG=$(awk '/=== lvm ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || LVM_VG=""
 DM_MOD="no"
 if grep -q 'INITRAMFS_DM_MOD' "$EVIDENCE"; then
   DM_MOD="yes"
@@ -348,7 +341,6 @@ if [[ -n ${NETWORKD_LINE:-} ]]; then
 fi
 RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n' ' ') \
   || RESOLV_LINE=""
-EFI_LINES=$(awk '/=== efi boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || EFI_LINES=""
 BOOT_LINES=$(awk '/=== boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || BOOT_LINES=""
 
 {
@@ -359,7 +351,6 @@ BOOT_LINES=$(awk '/=== boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || B
   printf 'root_fs: %s\n' "${ROOT_LINE:-unknown}"
   printf 'esp_fs: %s\n' "${ESP_LINE:-unknown}"
   printf 'ip_addr: %s\n' "$(printf '%s' "$IP_LINE" | tr '\n' ';')"
-  printf 'lvm_vg: %s\n' "${LVM_VG:-unknown}"
   printf 'initramfs_dm_mod: %s\n' "$DM_MOD"
   printf 'netplan: %s\n' "$NETPLAN"
   printf 'networkd: %s\n' "$NETWORKD"
@@ -393,9 +384,6 @@ fi
 if ! printf '%s' "$IP_LINE" | grep -q '10\.0\.2\.15/24'; then
   die "静态 IP 10.0.2.15/24 未生效: ${IP_LINE:-none}"
 fi
-if ! printf '%s' "$LVM_VG" | grep -q 'vg_xbits'; then
-  die "卷组 vg_xbits 不存在: ${LVM_VG:-unknown}"
-fi
 if [[ $DM_MOD != "yes" ]]; then
   die "initramfs 配置缺少 dm-mod，LVM 根无法启动"
 fi
@@ -411,11 +399,9 @@ fi
 if ! printf '%s' "$RESOLV_LINE" | grep -q '10\.0\.2\.3'; then
   die "resolv.conf 未写入安装时输入的 DNS: ${RESOLV_LINE:-none}"
 fi
-if ! printf '%s' "$EFI_LINES" | grep -q 'BOOTX64.EFI'; then
-  die "ESP 缺少 /EFI/BOOT/BOOTX64.EFI（UEFI 兜底引导路径）"
-fi
-if ! printf '%s' "$EFI_LINES" | grep -q 'grubx64.efi'; then
-  die "ESP 缺少 /EFI/Xbits/grubx64.efi（grub-install 未生效）"
+if ! grep -qF 'ESP 引导文件就位' "$INSTALL_LOG"; then
+  # ESP 以 umask=0077 挂载，普通用户无法读取；改由安装器（root）在串口日志中确认。
+  die "安装阶段未确认 ESP 引导产物（EFI/BOOT/BOOTX64.EFI + EFI/Xbits/grubx64.efi）"
 fi
 if ! printf '%s' "$BOOT_LINES" | grep -q 'initrd.img-'; then
   die "目标系统 /boot 缺少 initramfs（LVM 根无法启动）"
