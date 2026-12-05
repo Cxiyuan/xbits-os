@@ -1,0 +1,29 @@
+[Unit]
+# Xbits OS Base 自研安装器（路线 C）：live 介质的主要用途。
+# 由 build-installer-layer.sh 复制到 /etc/systemd/system/ 并在 multi-user.target 启用；
+# 串口 getty 由该脚本 mask（/dev/null），避免与安装器抢 ttyS0。
+Description=Xbits OS Base installer (self-developed, ttyS0)
+After=local-fs.target
+Before=getty.target
+IgnoreOnIsolate=yes
+
+[Service]
+Type=simple
+# 安装器以 root 执行分区/LVM/mount/unsquashfs/grub-install。
+User=root
+# 行式问答固定走串口控制台：tty1 可另行手动执行 /usr/lib/xbits/installer.sh。
+# systemd 的 StandardInput 只接受 tty（具体设备由 TTYPath 指定），不能直接写 ttyS0。
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS0
+TTYReset=yes
+TTYVHangup=yes
+# 安装过程耗时长（TCG 下尤甚），不设启动超时；失败必须由安装器显式退出。
+TimeoutStartSec=infinity
+Restart=no
+# 失败不得静默重试，保留现场供串口诊断。
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,464 @@
+#!/bin/bash
+# Xbits OS Base 最小安装器（FP-08 / TASK-09，自研路线 C）。
+#
+# 设计：
+#   - 行式问答，ttyS0 与 tty1 均可用（由 systemd 单元决定 StandardInput/Output）。
+#   - 若有卷标为 XBITSINSTALL 的配置盘且内含 install.conf，则无人值守读取（CI 用）。
+#   - 分区：GPT + ESP 512MiB(FAT32) + LVM(type 8e00) + ext4 根。
+#   - 目标系统来自安装介质上的 casper/filesystem.squashfs（离线，无外网依赖）。
+#   - 安装后系统必须能启动：目标含 lvm2，并在 chroot 内重建 initramfs（含 dm-mod）。
+#   - Secure Boot 已取消：不需要 shim，直接安装 grub-efi。
+#
+# 铁律：任何一步失败都必须显式打印原因并停住，不得静默继续或降级。
+set -Eeuo pipefail
+
+# ---------------------------------------------------------------- 基础定义
+CONF_LABEL="XBITSINSTALL"
+CONF_MOUNT=/run/xbits-install-config
+SOURCE_SQUASHFS=/cdrom/casper/filesystem.squashfs
+TARGET=/target
+ESP_SIZE_MIB=512
+VG_NAME="vg_xbits"
+LV_NAME="lv_root"
+
+LOG_FILE=/var/log/xbits-installer.log
+mkdir -p /var/log
+# 同时输出到串口/控制台与日志文件。
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+log()  { printf '[installer] %s\n' "$*"; }
+fail() { printf '[installer] ERROR: %s\n' "$*" >&2; printf '[installer] 安装中止（详见 %s）\n' "$LOG_FILE" >&2; exit 1; }
+
+ask() {
+  # ask <变量名> <提示> <默认值>
+  local __var=$1 __prompt=$2 __default=${3:-}
+  local __reply=""
+  if [[ -n $__default ]]; then
+    printf '%s [%s]: ' "$__prompt" "$__default"
+  else
+    printf '%s: ' "$__prompt"
+  fi
+  read -r __reply
+  [[ -n $__reply ]] || __reply=$__default
+  printf -v "$__var" '%s' "$__reply"
+}
+
+ask_secret() {
+  # ask_secret <变量名> <提示>
+  local __var=$1 __prompt=$2 __reply="" __reply2=""
+  while :; do
+    printf '%s: ' "$__prompt"
+    read -r -s __reply
+    printf '\n'
+    [[ -n $__reply ]] || { printf '密码不能为空\n'; continue; }
+    printf '再次输入确认: '
+    read -r -s __reply2
+    printf '\n'
+    if [[ $__reply != "$__reply2" ]]; then
+      printf '两次输入不一致，请重试\n'
+      continue
+    fi
+    break
+  done
+  printf -v "$__var" '%s' "$__reply"
+}
+
+confirm() {
+  # confirm <提示>；必须明确输入 yes 才通过（破坏性操作）。
+  local __prompt=$1 __reply=""
+  printf '%s\n输入 yes 继续，其他任意键中止: ' "$__prompt"
+  read -r __reply
+  [[ $__reply == "yes" ]] || fail "操作被操作员取消"
+}
+
+# ---------------------------------------------------------------- 配置来源
+load_config_disk() {
+  # 没有配置盘是正常情形（转交互问答）；有配置盘但内容非法则显式中止。
+  local dev=""
+  dev=$(blkid -L "$CONF_LABEL" 2>/dev/null) || dev=""
+  if [[ -z $dev ]]; then
+    CONF_DEV=""
+    return 0
+  fi
+  log "发现配置盘：$dev（卷标 $CONF_LABEL）"
+  CONF_DEV=$dev
+  mkdir -p "$CONF_MOUNT"
+  mount -o ro "$dev" "$CONF_MOUNT" || fail "配置盘挂载失败: $dev"
+  if [[ ! -f "$CONF_MOUNT/install.conf" ]]; then
+    umount "$CONF_MOUNT"
+    fail "配置盘缺少 install.conf"
+  fi
+  # 解析 KEY=VALUE（只认白名单键，忽略整行注释与空行）。
+  # 不做行内 `#` 截断：口令可能含 `#`，截断会静默改错密码。
+  local line key value
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -z $line || ${line:0:1} == "#" ]] && continue
+    [[ $line == *=* ]] || fail "install.conf 非法行（应为 KEY=VALUE）: $line"
+    key=${line%%=*}
+    value=${line#*=}
+    case $key in
+      disk)     CFG_DISK=$value ;;
+      hostname) CFG_HOSTNAME=$value ;;
+      username) CFG_USERNAME=$value ;;
+      password) CFG_PASSWORD=$value ;;
+      ip)       CFG_IP=$value ;;
+      gateway)  CFG_GATEWAY=$value ;;
+      dns)      CFG_DNS=$value ;;
+      *) fail "install.conf 未知配置项: $key" ;;
+    esac
+  done < "$CONF_MOUNT/install.conf"
+  log "已加载配置盘（无人值守模式）"
+  return 0
+}
+
+# ---------------------------------------------------------------- 采集参数
+collect_interactive() {
+  log "=== Xbits OS Base 安装器（交互模式） ==="
+  log "可用磁盘："
+  lsblk -d -o NAME,SIZE,TYPE,MODEL | sed 's/^/    /'
+
+  ask CFG_DISK "目标磁盘（如 /dev/sda，将整盘重建，数据全部丢失）"
+  [[ -n ${CFG_DISK:-} ]] || fail "必须指定目标磁盘"
+  [[ -b $CFG_DISK ]] || fail "不是块设备: $CFG_DISK"
+
+  ask CFG_HOSTNAME "主机名" "xbits-os"
+  ask CFG_USERNAME "管理员用户名" "xbits"
+  ask_secret CFG_PASSWORD "管理员密码"
+
+  ask CFG_IP "静态 IP（CIDR，如 192.168.1.10/24）"
+  [[ -n ${CFG_IP:-} ]] || fail "必须输入静态 IP"
+  ask CFG_GATEWAY "网关（如 192.168.1.1）"
+  [[ -n ${CFG_GATEWAY:-} ]] || fail "必须输入网关"
+  ask CFG_DNS "DNS（如 223.5.5.5）" "223.5.5.5"
+
+  log "即将安装到 $CFG_DISK：主机名=$CFG_HOSTNAME 用户=$CFG_USERNAME IP=$CFG_IP 网关=$CFG_GATEWAY DNS=$CFG_DNS"
+  confirm "目标磁盘 $CFG_DISK 将被完全擦除（GPT 重新分区）"
+}
+
+# ---------------------------------------------------------------- 参数校验
+validate_config() {
+  [[ -n ${CFG_DISK:-} && -b ${CFG_DISK:-} ]] || fail "目标磁盘无效: ${CFG_DISK:-<空>}"
+  # 防止配置盘的设备名与目标磁盘相同/被误指：一旦相同会直接擦掉安装源配置盘。
+  if [[ -n ${CONF_DEV:-} ]]; then
+    local target_real conf_real
+    target_real=$(readlink -f "$CFG_DISK")
+    conf_real=$(readlink -f "$CONF_DEV")
+    [[ $target_real != "$conf_real" ]] \
+      || fail "目标磁盘与配置盘是同一设备（$CFG_DISK），拒绝继续"
+  fi
+  [[ -n ${CFG_HOSTNAME:-} ]] || fail "缺少 hostname"
+  [[ -n ${CFG_USERNAME:-} ]] || fail "缺少 username"
+  [[ $CFG_USERNAME =~ ^[a-z][a-z0-9_-]*$ ]] || fail "用户名非法（小写字母开头）: $CFG_USERNAME"
+  [[ -n ${CFG_PASSWORD:-} ]] || fail "缺少 password"
+  [[ ${CFG_IP:-} =~ ^[0-9.]+/[0-9]+$ ]] || fail "IP 必须为 CIDR 形式: ${CFG_IP:-<空>}"
+  [[ -n ${CFG_GATEWAY:-} ]] || fail "缺少 gateway"
+  [[ -n ${CFG_DNS:-} ]] || fail "缺少 dns"
+  [[ -f $SOURCE_SQUASHFS ]] || fail "安装介质缺少目标系统镜像: $SOURCE_SQUASHFS"
+}
+
+# ---------------------------------------------------------------- 分区与文件系统
+disk_part_path() {
+  # disk_part_path <disk> <index>：兼容 /dev/sda1 与 /dev/nvme0n1p1
+  local disk=$1 idx=$2
+  if [[ $disk =~ [0-9]$ ]]; then
+    printf '%sp%s\n' "$disk" "$idx"
+  else
+    printf '%s%s\n' "$disk" "$idx"
+  fi
+}
+
+partition_disk() {
+  log "分区：GPT + ESP ${ESP_SIZE_MIB}MiB + LVM"
+  wipefs -a "$CFG_DISK" || fail "wipefs 失败: $CFG_DISK"
+  parted -s "$CFG_DISK" mklabel gpt || fail "创建 GPT 失败"
+  parted -s --align optimal "$CFG_DISK" mkpart ESP fat32 1MiB "$((ESP_SIZE_MIB + 1))MiB" \
+    || fail "创建 ESP 分区失败"
+  parted -s "$CFG_DISK" set 1 esp on || fail "设置 ESP 标志失败"
+  parted -s --align optimal "$CFG_DISK" mkpart xbits-lvm ext4 "$((ESP_SIZE_MIB + 1))MiB" 100% \
+    || fail "创建 LVM 分区失败"
+  parted -s "$CFG_DISK" set 2 lvm on || fail "设置 LVM 标志失败"
+  partprobe "$CFG_DISK" || fail "partprobe 失败"
+  if ! udevadm settle; then
+    log "警告：udevadm settle 返回非零（继续，后续按块设备存在性校验）"
+  fi
+
+  ESP_PART=$(disk_part_path "$CFG_DISK" 1)
+  LVM_PART=$(disk_part_path "$CFG_DISK" 2)
+  [[ -b $ESP_PART ]] || fail "ESP 分区不存在: $ESP_PART"
+  [[ -b $LVM_PART ]] || fail "LVM 分区不存在: $LVM_PART"
+}
+
+mkfs_and_lvm() {
+  log "格式化 ESP（FAT32）"
+  mkfs.vfat -F 32 -n XBITS_ESP "$ESP_PART" || fail "mkfs.vfat 失败: $ESP_PART"
+
+  log "创建 LVM：$VG_NAME/$LV_NAME"
+  # device-mapper 是 LVM 前提；live 内核按需加载，缺失即无法继续。
+  modprobe dm-mod || fail "无法加载 dm-mod（device-mapper 不可用）"
+  modprobe dm-snapshot || log "警告：dm-snapshot 不可用（不影响本次安装）"
+  pvcreate -ff -y "$LVM_PART" || fail "pvcreate 失败: $LVM_PART"
+  vgcreate "$VG_NAME" "$LVM_PART" || fail "vgcreate 失败"
+  # 根逻辑卷占满剩余空间。
+  lvcreate -l 100%FREE -n "$LV_NAME" "$VG_NAME" || fail "lvcreate 失败"
+  # 设备路径以 lvs 为准，避免手工拼接 device-mapper 名称出错（连字符转义规则复杂）。
+  ROOT_LV=$(lvs --noheadings -o lv_path "$VG_NAME/$LV_NAME" | tr -d ' ')
+  [[ -b ${ROOT_LV:-} ]] || fail "根逻辑卷不存在: ${ROOT_LV:-<空>}"
+
+  log "格式化根（ext4）：$ROOT_LV"
+  mkfs.ext4 -F -L xbits-root "$ROOT_LV" || fail "mkfs.ext4 失败: $ROOT_LV"
+}
+
+mount_target() {
+  log "挂载目标根到 $TARGET"
+  mkdir -p "$TARGET"
+  mount "$ROOT_LV" "$TARGET" || fail "挂载根失败"
+}
+
+mount_esp() {
+  log "挂载 ESP 到 $TARGET/boot/efi"
+  mkdir -p "$TARGET/boot/efi"
+  mount "$ESP_PART" "$TARGET/boot/efi" || fail "挂载 ESP 失败"
+}
+
+# ---------------------------------------------------------------- 解包目标系统
+unpack_rootfs() {
+  log "解包目标系统镜像到 $TARGET（离线）"
+  # /cdrom 由 casper 挂载；若不存在则尝试常见挂载点。
+  if [[ ! -f $SOURCE_SQUASHFS ]]; then
+    fail "找不到 $SOURCE_SQUASHFS；请确认从安装介质启动"
+  fi
+  unsquashfs -f -d "$TARGET" "$SOURCE_SQUASHFS" || fail "unsquashfs 解包失败"
+}
+
+# ---------------------------------------------------------------- 写目标系统配置
+uuid_of() {
+  blkid -s UUID -o value "$1" || fail "无法获取 UUID: $1"
+}
+
+write_fstab() {
+  local root_uuid esp_uuid
+  root_uuid=$(uuid_of "$ROOT_LV")
+  esp_uuid=$(uuid_of "$ESP_PART")
+  log "写 /etc/fstab（root UUID=$root_uuid, ESP UUID=$esp_uuid）"
+  cat > "$TARGET/etc/fstab" <<EOF
+# /etc/fstab（由 Xbits 安装器生成）
+UUID=$root_uuid  /            ext4  defaults,errors=remount-ro  0 1
+UUID=$esp_uuid   /boot/efi    vfat  umask=0077                  0 1
+EOF
+}
+
+detect_nic() {
+  # 取第一个非 lo 的物理/虚拟网卡名。
+  local nic=""
+  nic=$(ip -o link show | awk -F': ' '$2 != "lo" {print $2; exit}')
+  [[ -n $nic ]] || fail "未检测到可用网卡"
+  printf '%s\n' "$nic"
+}
+
+write_netplan() {
+  local nic
+  nic=$(detect_nic)
+  log "写 netplan 静态配置（网卡 $nic -> $CFG_IP，网关 $CFG_GATEWAY，DNS $CFG_DNS）"
+  mkdir -p "$TARGET/etc/netplan"
+  cat > "$TARGET/etc/netplan/00-xbits-static.yaml" <<EOF
+# 由 Xbits 安装器生成：安装时输入的静态网络配置。
+network:
+  version: 2
+  ethernets:
+    $nic:
+      addresses: [$CFG_IP]
+      routes:
+        - to: default
+          via: $CFG_GATEWAY
+      nameservers:
+        addresses: [$CFG_DNS]
+EOF
+  chmod 0600 "$TARGET/etc/netplan/00-xbits-static.yaml"
+  # 目标系统不应残留 live 环境的临时配置。
+  rm -f "$TARGET/etc/netplan/01-netcfg.yaml" "$TARGET/etc/netplan/50-cloud-init.yaml"
+
+  # netplan 默认渲染器是 systemd-networkd（未安装 NetworkManager）。必须确保
+  # networkd 存在并在开机启用，否则静态 IP 不会生效、SSH 无法登录。
+  [[ -x "$TARGET/usr/lib/systemd/systemd-networkd" || -x "$TARGET/lib/systemd/systemd-networkd" ]] \
+    || fail "目标系统缺少 systemd-networkd（无法应用 netplan 静态配置）"
+  chroot "$TARGET" systemctl enable systemd-networkd.service \
+    || fail "启用 systemd-networkd.service 失败"
+
+  # 目标系统未安装 systemd-resolved，networkd 不会代写 resolv.conf：
+  # 直接把安装时输入的 DNS 写入 resolv.conf，保证域名解析可用。
+  # prepare_chroot 不再覆盖该文件（不会把 live 环境的 DNS 带进目标系统）。
+  cat > "$TARGET/etc/resolv.conf" <<EOF
+# 由 Xbits 安装器生成：静态 DNS（netplan 同步声明 nameservers）。
+nameserver $CFG_DNS
+EOF
+}
+
+write_identity() {
+  log "设置主机名与管理员账号"
+  printf '%s\n' "$CFG_HOSTNAME" > "$TARGET/etc/hostname"
+  cat > "$TARGET/etc/hosts" <<EOF
+127.0.0.1 localhost
+127.0.1.1 $CFG_HOSTNAME
+::1       localhost ip6-localhost ip6-loopback
+EOF
+
+  # 创建用户（目标层已含 sudo 组）。chroot 内执行，保证 /etc/passwd 等落在目标盘。
+  if chroot "$TARGET" id "$CFG_USERNAME" >/dev/null 2>&1; then
+    log "用户 $CFG_USERNAME 已存在，更新密码与组"
+  else
+    chroot "$TARGET" useradd -m -s /bin/bash -G sudo "$CFG_USERNAME" \
+      || fail "创建用户失败: $CFG_USERNAME"
+  fi
+  printf '%s:%s\n' "$CFG_USERNAME" "$CFG_PASSWORD" | chroot "$TARGET" chpasswd \
+    || fail "设置密码失败"
+}
+
+enable_ssh() {
+  log "启用 SSH"
+  # 目标层必须已安装 openssh-server；缺失说明 base-packages 配置有误。
+  [[ -f "$TARGET/usr/sbin/sshd" ]] || fail "目标系统缺少 openssh-server（base-packages 配置错误）"
+  # 仅允许密钥/密码登录由安全基线 TASK-13 收紧；此处保证首次可登录。
+  cat > "$TARGET/etc/ssh/sshd_config.d/00-xbits-installer.conf" <<'EOF'
+# 由 Xbits 安装器生成：首次登录可用密码；TASK-13 安全基线会进一步收紧。
+PasswordAuthentication yes
+PermitRootLogin no
+EOF
+  mkdir -p "$TARGET/etc/systemd/system/multi-user.target.wants"
+  chroot "$TARGET" systemctl enable ssh.service \
+    || fail "启用 ssh.service 失败"
+}
+
+prepare_chroot() {
+  log "准备 chroot 环境"
+  mount --bind /dev "$TARGET/dev" || fail "bind /dev 失败"
+  mount --bind /dev/pts "$TARGET/dev/pts" || fail "bind /dev/pts 失败"
+  mount -t proc proc "$TARGET/proc" || fail "挂载 proc 失败"
+  mount -t sysfs sysfs "$TARGET/sys" || fail "挂载 sysfs 失败"
+  # /etc/resolv.conf 由 write_netplan 按安装输入生成，绝不复制 live 环境 DNS。
+}
+
+cleanup_chroot() {
+  # 逆序卸载 target 内的伪文件系统（挂载点仍存在才卸）。
+  for m in "$TARGET/sys" "$TARGET/proc" "$TARGET/dev/pts" "$TARGET/dev"; do
+    if mountpoint -q "$m"; then
+      umount "$m" || log "警告：卸载失败 $m"
+    fi
+  done
+}
+
+setup_lvm_initramfs() {
+  log "配置目标系统 initramfs 支持 LVM 根"
+  # 目标层必须含 lvm2；缺失会导致装完无法激活根卷而启动失败。
+  [[ -f "$TARGET/sbin/lvm" || -f "$TARGET/usr/sbin/lvm" ]] || fail "目标系统缺少 lvm2（base-packages 配置错误）"
+  mkdir -p "$TARGET/etc/initramfs-tools"
+  # dm-mod 是 device-mapper 核心；lvm2 自带的 local-top 脚本依赖它提前可用。
+  if [[ -f "$TARGET/etc/initramfs-tools/modules" ]]; then
+    grep -qx 'dm-mod' "$TARGET/etc/initramfs-tools/modules" \
+      || printf 'dm-mod\n' >> "$TARGET/etc/initramfs-tools/modules"
+  else
+    printf 'dm-mod\n' > "$TARGET/etc/initramfs-tools/modules"
+  fi
+  # 确保 initramfs 使用 most 模式（包含 LVM 所需模块）。
+  if [[ -f "$TARGET/etc/initramfs-tools/initramfs.conf" ]]; then
+    if grep -qE '^MODULES=' "$TARGET/etc/initramfs-tools/initramfs.conf"; then
+      sed -i 's/^MODULES=.*/MODULES=most/' "$TARGET/etc/initramfs-tools/initramfs.conf"
+    else
+      printf 'MODULES=most\n' >> "$TARGET/etc/initramfs-tools/initramfs.conf"
+    fi
+  else
+    printf 'MODULES=most\n' > "$TARGET/etc/initramfs-tools/initramfs.conf"
+  fi
+  chroot "$TARGET" update-initramfs -u -k all || fail "update-initramfs 失败（LVM 根可能无法启动）"
+  # 断言生成物存在，否则明确判定装完起不来。
+  local kver
+  kver=$(find "$TARGET/boot" -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sed 's/^vmlinuz-//' | sort -V | tail -1)
+  [[ -n $kver ]] || fail "目标系统缺少内核镜像"
+  [[ -s "$TARGET/boot/initrd.img-$kver" ]] || fail "目标系统缺少 initramfs: initrd.img-$kver"
+}
+
+install_grub() {
+  log "安装 GRUB（UEFI，Secure Boot 已取消，无需 shim）"
+  # live 环境若通过串口引导，则安装后系统同样把内核日志输出到串口：
+  # 既便于远程诊断，也让 CI 在引导失败时拿到串口证据。物理机未用串口引导时不加。
+  if grep -q 'console=ttyS0' /proc/cmdline; then
+    mkdir -p "$TARGET/etc/default/grub.d"
+    cat > "$TARGET/etc/default/grub.d/99-xbits-console.cfg" <<'EOF'
+# 由 Xbits 安装器生成：live 环境使用串口控制台时，安装后系统保留串口输出。
+GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200n8"
+EOF
+    log "已配置安装后系统串口控制台（检测到 live 使用 console=ttyS0）"
+  fi
+
+  chroot "$TARGET" grub-install \
+    --target=x86_64-efi \
+    --efi-directory=/boot/efi \
+    --boot-directory=/boot \
+    --bootloader-id=Xbits \
+    --no-nvram \
+    --recheck \
+    || fail "grub-install 失败"
+
+  # 兜底：把 grub 复制到可移动介质默认路径，部分固件只认 EFI/BOOT/BOOTX64.EFI。
+  local esp_efi="$TARGET/boot/efi/EFI"
+  [[ -f "$esp_efi/Xbits/grubx64.efi" ]] || fail "grub-install 未生成 EFI/Xbits/grubx64.efi"
+  mkdir -p "$esp_efi/BOOT"
+  cp "$esp_efi/Xbits/grubx64.efi" "$esp_efi/BOOT/BOOTX64.EFI" \
+    || fail "复制 BOOTX64.EFI 失败"
+
+  chroot "$TARGET" grub-mkconfig -o /boot/grub/grub.cfg || fail "grub-mkconfig 失败"
+  [[ -s "$TARGET/boot/grub/grub.cfg" ]] || fail "grub.cfg 为空"
+}
+
+# ---------------------------------------------------------------- 主流程
+main() {
+  CFG_DISK=""; CFG_HOSTNAME=""; CFG_USERNAME=""; CFG_PASSWORD=""
+  CFG_IP=""; CFG_GATEWAY=""; CFG_DNS=""; CONF_DEV=""
+
+  log "Xbits OS Base 安装器启动（$(date -u '+%Y-%m-%dT%H:%M:%SZ')）"
+
+  load_config_disk
+  # 没有配置盘（CONF_DEV 为空）时转行式问答；有配置盘则已完成校验绑定。
+  if [[ -z ${CONF_DEV:-} ]]; then
+    collect_interactive
+  fi
+  validate_config
+
+  # 清理残留挂载/卷组（重复运行或异常中断后的恢复）。
+  cleanup_chroot
+  if mountpoint -q "$TARGET"; then umount "$TARGET" || fail "无法卸载 $TARGET"; fi
+  vgchange -an "$VG_NAME" >/dev/null 2>&1 || :
+
+  partition_disk
+  mkfs_and_lvm
+  mount_target
+  unpack_rootfs
+  # ESP 在解包后再挂载：目标 squashfs 可能含空的 /boot/efi 目录，
+  # 若先挂载再解包，unsquashfs 会往 ESP 上写文件。
+  mount_esp
+  write_fstab
+  write_netplan
+  write_identity
+
+  prepare_chroot
+  # 从这里开始若失败必须卸载，故用 trap 保证清理。
+  trap 'cleanup_chroot' EXIT
+  enable_ssh
+  setup_lvm_initramfs
+  install_grub
+  cleanup_chroot
+  trap - EXIT
+
+  log "安装完成：$CFG_DISK -> $VG_NAME/$LV_NAME，主机名 $CFG_HOSTNAME"
+  sync
+  # 卸载失败说明仍有写入未落盘，不能静默重启。
+  umount "$TARGET/boot/efi" || fail "卸载 ESP 失败"
+  umount "$TARGET" || fail "卸载根失败"
+  vgchange -an "$VG_NAME" >/dev/null 2>&1 || log "警告：停用卷组失败"
+  log "安装完成，重启进入首次登录"
+  # 重启：CI 用 -no-reboot 让 QEMU 退出，作为「安装已完成」的可靠信号。
+  systemctl reboot || reboot -f
+}
+
+main "$@"

@@ -2,8 +2,8 @@
 #
 # 作用域（PM 裁定，design/feature-spec-os-base.md 0.3）：
 #   本清单只约束安装后目标系统（即 casper/filesystem.squashfs 承载的目标 rootfs）。
-#   live/安装器环境（filesystem.installer.squashfs）为运行 Subiquity 允许携带
-#   snapd / core24 / subiquity，属明确豁免；豁免不得外溢到目标系统。
+#   路线 C 安装器为自研脚本，live/安装器层同样不含 snapd/cloud-init；
+#   目标层仍必须满足本清单，分层口径不得放松。
 #
 # 格式：每行一个 Debian 包名，行内 `#` 之后为理由（人读，不参与解析）。
 # 语义：目标 rootfs 安装完成后对"已安装且命中本清单"的包执行 purge；构建结束前逐个断言

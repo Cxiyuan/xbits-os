@@ -322,15 +322,14 @@ mkdir -p "$ROOTFS/var/lib/apt/lists/partial" "$ROOTFS/var/cache/apt/archives/par
 
 cleanup
 
-# live/安装器层：以已收敛的目标系统 rootfs 作为 overlay lowerdir，只把增量
-# （snapd、Subiquity snap 等）打进独立 squashfs，目标系统 squashfs 不含 snapd。
-log "构建 live/安装器层（snapd + Subiquity snap，仅存在于 live 层）"
+# live/安装器层：以已收敛的目标系统 rootfs 作为 overlay lowerdir，只把
+# 自研安装器脚本与分区/LVM/GRUB 工具打进独立 squashfs。
+log "构建 live/安装器层（自研安装器，仅存在于 live 层）"
 bash "$SCRIPT_DIR/build-installer-layer.sh" \
   --root "$ROOTFS" \
   --work "$WORK_DIR/installer-layer" \
   --out-dir "$OUT_DIR" \
   --packages "$CONFIG_DIR/installer-packages.txt" \
-  --snaps "$CONFIG_DIR/installer-snaps.txt" \
   --layer-name "$ISO_LAYERFS_PATH" \
   --config-dir "$CONFIG_DIR"
 
@@ -342,35 +341,23 @@ INSTALLER_SQUASHFS="$OUT_DIR/$ISO_LAYERFS_PATH"
 bash "$SCRIPT_DIR/verify-target-clean.sh" --root "$ROOTFS" --list "$CONFIG_DIR/target-forbidden.txt"
 log "分层断言通过：目标系统 rootfs 无 snapd/禁用组件"
 
-# AUD-2：生成 ISO 内离线 apt 仓库，并把目标层 apt 源改为仅本地介质。
-# 这样 curtin/subiquity 在安装时的 apt-get update 不依赖外网（spec：安装过程无外网依赖）。
-log "生成 ISO 内离线 apt 仓库（目标层源改为仅本地介质）"
-bash "$SCRIPT_DIR/build-local-repo.sh" \
-  --root "$ROOTFS" \
-  --out-dir "$ISOROOT" \
-  --packages "grub-efi-amd64 grub-efi-amd64-signed shim-signed efibootmgr grub2-common linux-image-generic" \
-  > "$OUT_DIR/local-repo-report.txt"
+# 目标系统安装后需要 netplan 配置静态网络：安装器会写 /etc/netplan，
+# 因此目标层必须存在 netplan.io（base-packages 已含），且 netplan 的默认渲染器
+# systemd-networkd 必须随 systemd 存在，否则静态 IP 不会生效。
+[[ -x "$ROOTFS/usr/sbin/netplan" || -x "$ROOTFS/sbin/netplan" ]] \
+  || die "目标层缺少 netplan（base-packages 配置错误）"
+[[ -x "$ROOTFS/usr/lib/systemd/systemd-networkd" || -x "$ROOTFS/lib/systemd/systemd-networkd" ]] \
+  || die "目标层缺少 systemd-networkd（netplan 静态配置无法应用）"
+[[ -f "$ROOTFS/usr/sbin/sshd" ]] || die "目标层缺少 openssh-server（base-packages 配置错误）"
 
-# 断言：目标层不得残留任何公网 apt 源（AUD-2）。
-if grep -rqsE 'https?://(archive|security)\.ubuntu\.com|https?://[a-z.]*ubuntu\.com/ubuntu' \
-  "$ROOTFS/etc/apt/sources.list" "$ROOTFS/etc/apt/sources.list.d/" 2>/dev/null; then
-  die "目标层残留公网 apt 源，违反离线安装口径"
-fi
-if [[ ! -f "$ROOTFS/etc/apt/sources.list.d/cdrom.sources" ]]; then
-  die "目标层缺少 cdrom.sources（离线安装源）"
-fi
-log "离线源断言通过：目标层仅本地介质源"
-
-# 离线仓库下载（chroot 内 apt-get update）已结束，现在再清空构建机的 DNS，
-# 保证目标系统镜像不写入构建环境网络配置。
-printf '%s\n' '# 网络配置在 TASK-13 安全基线中落地（netplan/DHCP）；基线镜像不写入构建机的 DNS。' \
+# 清理构建机 DNS，保证目标系统镜像不写入构建环境网络配置。
+printf '%s\n' '# 网络配置由安装器写入（netplan 静态地址）；基线镜像不写入构建机的 DNS。' \
   > "$ROOTFS/etc/resolv.conf"
 
 mkdir -p "$ISOROOT/casper" "$ISOROOT/boot" "$ISOROOT/.disk"
 cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
 cp -a "$INITRD_IMAGE" "$ISOROOT/casper/initrd"
 cp -a "$INSTALLER_SQUASHFS" "$ISOROOT/casper/$ISO_LAYERFS_PATH"
-cp -a "$CONFIG_DIR/autoinstall.yaml" "$ISOROOT/autoinstall.yaml"
 printf '%s (%s) %s\n' "$ISO_PRODUCT" "$(date -u +%Y-%m-%d)" "$UBUNTU_ARCH" > "$ISOROOT/.disk/info"
 
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
@@ -382,25 +369,9 @@ mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
   -e 'proc/*' 'sys/*' 'dev/*' 'tmp/*' 'run/*' \
   -no-progress
 
-# filesystem.size 与 install-sources.yaml 的 size 必须描述实际打出的 squashfs
-# （AUD-6：先打包再 stat，且用文件字节数，与上游 casper 语义一致）。
+# filesystem.size 必须描述实际打出的 squashfs（AUD-6：先打包再 stat）。
 TARGET_SQUASHFS_BYTES=$(stat -c %s "$ISOROOT/casper/filesystem.squashfs")
 printf '%s\n' "$TARGET_SQUASHFS_BYTES" > "$ISOROOT/casper/filesystem.size"
-# Subiquity 从 /cdrom/casper/install-sources.yaml 读取安装源（subiquity/models/source.py）。
-# path 相对于 /cdrom/casper；squashfs 方案由 curtin 的 sanitize_source 映射为 fsimage。
-cat > "$ISOROOT/casper/install-sources.yaml" <<EOF
-# 由 build-iso.sh 生成：安装源为目标系统层，不含 snapd（FP-01 分层口径）。
-- variant: server
-  id: xbits-base
-  name:
-    en: "$ISO_PRODUCT"
-  description:
-    en: "Xbits OS Base $UBUNTU_RELEASE target system layer"
-  path: filesystem.squashfs
-  size: $TARGET_SQUASHFS_BYTES
-  type: squashfs
-  default: true
-EOF
 
 GRUB_CFG="$WORK_DIR/grub.cfg"
 cat > "$GRUB_CFG" <<EOF

@@ -24,16 +24,12 @@ build/
 │   ├── kernel-capabilities.tsv      内核能力保留基线（符号级，禁止裁剪）
 │   ├── kernel-capabilities.md       能力域映射、验证方法与责任人
 │   ├── installer-packages.txt       live/安装器层专用 deb 包（仅进 live 层）
-│   ├── installer-snaps.txt          live/安装器层暂存的 snap（钉死修订号与摘要）
-│   ├── installer-bootstrap.sh       live 启动时离线安装 snap 并准备安装器（AUD-1）
-│   ├── xbits-installer-bootstrap.service  live 启动单元：离线安装 snap
-│   ├── xbits-subiquity.service      live 启动单元：在 ttyS0 运行 Subiquity
-│   ├── target-forbidden.txt         目标层禁用组件清单（构建期与产物期共用，AUD-5）
-│   └── autoinstall.yaml             Subiquity autoinstall 配置（人工触发安装）
+│   ├── installer.sh                 自研最小安装器（行式问答 / 配置盘，GPT+ESP+LVM+ext4+GRUB）
+│   ├── xbits-installer.service      live 启动单元：在 ttyS0 运行安装器
+│   └── target-forbidden.txt         目标层禁用组件清单（构建期与产物期共用，AUD-5）
 └── scripts/
     ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> 分层 squashfs -> UEFI ISO -> 校验
     ├── build-installer-layer.sh     构建 live/安装器增量层（overlayfs，目标系统不被修改）
-    ├── build-local-repo.sh          生成 ISO 内离线 apt 仓库并把目标源改为本地（AUD-2）
     ├── verify-target-clean.sh       目标层禁用组件校验（构建期与产物期共用，AUD-5）
     ├── qemu-boot-smoke.sh           QEMU UEFI 引导冒烟（FP-18，无 KVM 时 TCG 降级）
     ├── qemu-install-login.sh        QEMU 安装 + 首次登录验证（FP-19）
@@ -47,31 +43,39 @@ build/
 
 ## 分层设计（live/安装器环境 vs 安装后目标系统）
 
-PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只适用于**安装后目标系统**；
-live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属明确豁免，但**目标系统必须无 snapd**。
+PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只适用于**安装后目标系统**。
+路线 C 起安装器自研，live/安装器层同样**不含** snapd/snap/cloud-init；目标层必须独立满足 FP-01。
 
 | 层 | ISO 内文件 | 内容 | 约束 |
 |---|---|---|---|
 | 目标系统层 | `casper/filesystem.squashfs` | 裁剪后的最小系统，也是安装源 | FP-01 全约束：无 snapd、无桌面、端口仅 22 |
-| 安装器增量层 | `casper/filesystem.installer.squashfs` | snapd、cloud-init、core24/snapd/subiquity snap、curtin 工具链 | 仅 live 层；不得进入目标系统 |
+| 安装器增量层 | `casper/filesystem.installer.squashfs` | 自研安装器脚本、systemd 单元、分区/LVM/GRUB/unsquashfs 工具 | 仅 live 层；不得进入目标系统 |
 
-- 构建方式：`build-installer-layer.sh` 以目标 rootfs 作 overlayfs **只读 lowerdir**，安装器包只写入
+- 构建方式：`build-installer-layer.sh` 以目标 rootfs 作 overlayfs **只读 lowerdir**，安装器包与脚本只写入
   upperdir，再单独打包为 `filesystem.installer.squashfs`；目标 rootfs 构建前后不变。
 - 引导方式：casper `layerfs-path=<ISO_LAYERFS_PATH>`（profile 定义），按点号回溯父层
   `filesystem.squashfs`，两层叠加为 live 环境。
-- 安装器启动（AUD-1）：live 层内置 `xbits-installer-bootstrap.service`，启动时用
-  `snap install --dangerous` 离线安装 core24/snapd/subiquity（不访问 store），随后
-  `xbits-subiquity.service` 在 ttyS0 启动 Subiquity；串口日志可核验。
-- 安装源与离线（AUD-2）：`casper/install-sources.yaml` 只指向目标层；ISO 内生成
-  `dists/`+`pool/` 本地 apt 仓库，目标层 apt 源改写为仅 `file:///cdrom`（`cdrom.sources`），
-  不留公网源。目标层预置 `grub-efi-amd64(-signed)`、`shim-signed`、`efibootmgr` 等引导包，
-  使 curtin 不触发联网安装。
+- 安装器启动：live 层内置 `xbits-installer.service`（`StandardInput/TTYPath=ttyS0`，构建期 mask
+  `serial-getty@ttyS0.service`），开机即运行 `/usr/lib/xbits/installer.sh`；tty1 保留 getty，
+  可手动执行同一脚本（交互问答）。
+- 安装器交互（`installer.sh`，9 步，全部显式校验、失败即停）：
+  1. 配置盘（卷标 `XBITSINSTALL`，内含 `install.conf`）存在则无人值守读取，否则行式问答；
+  2. 列出磁盘并选择目标盘（交互模式需输入 `yes` 二次确认，整盘重建）；
+  3. 主机名 / 管理员用户名 / 密码（交互时两次输入核对）；
+  4. 静态网络：IP/CIDR、网关、DNS；
+  5. GPT 分区：p1 ESP 512MiB(FAT32, esp 标志) + p2 LVM(8e00)；
+  6. `pvcreate/vgcreate/lvcreate`，`mkfs.vfat -F32` ESP、`mkfs.ext4` 根；
+  7. `unsquashfs -f -d /target /cdrom/casper/filesystem.squashfs`（离线，无外网依赖）；
+  8. 写 fstab(UUID)、netplan 静态配置、hostname/hosts、管理员账号（sudo）、启用 ssh；
+  9. chroot 内重建 initramfs（`dm-mod` + `MODULES=most`）并 `grub-install --target=x86_64-efi
+     --no-nvram`，复制 `\EFI\BOOT\BOOTX64.EFI` 兜底，`grub-mkconfig`，卸载后重启。
+- 离线：安装过程只使用 ISO/安装介质内的 squashfs 与 live 层工具，不访问公网 apt 源。
 - 校验（构建期 + 产物期共用同一份 `target-forbidden.txt`，AUD-5）：
-  - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；
-    并断言目标层无公网 apt 源、存在 `cdrom.sources`。
+  - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；并断言目标层含
+    netplan 与 sshd（安装后系统可用前提）。
   - 产物期：`verify-iso.sh` 对 ISO 内目标 squashfs 执行 `verify-target-clean.sh --squashfs`；
-    断言安装器层含 snapd + 3 个 snap + 启动单元；`install-sources.yaml` 不指向安装器层。
-- `filesystem.size` 与 `install-sources.yaml` 的 size 取打包后 `stat -c %s`（AUD-6）。
+    断言安装器层含 `/usr/lib/xbits/installer.sh`、`xbits-installer.service` 及其启用链接。
+- `filesystem.size` 取打包后 `stat -c %s`（AUD-6）。
 - 如实测 ISO > 1.5 GiB：停止上报，不放宽指标、不删能力。
 
 需求与验收文档位于仓库根目录 `design/`（仅本地保留，不入库）；测试用例位于 `test/`（测试 Agent 独占）。
@@ -86,17 +90,20 @@ live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属
 - 针对 `main` 的 pull request（提交即触发）；
 - 手动 `workflow_dispatch`。
 
-工作流两步：
+工作流任务：
 
 1. `config-check`：软件包/服务/监听端口/内核模块清单格式与一致性、内核能力清单完整性、脚本与
-   工作流的禁用模式扫描（含负向自检）、ShellCheck。
+   工作流的禁用模式扫描（含负向自检）、ShellCheck（含 `build/config/installer.sh`）。
 2. `build-iso`：上游可用性检查 -> 安装目标发行版 debootstrap/密钥环 -> 构建 -> 校验 -> 上传 artifact。
+3. `qemu-smoke`（FP-18）：QEMU UEFI 引导 ISO，串口必须出现自研安装器启动证据。
+4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`）无人值守安装 -> 从磁盘引导 -> SSH
+   首次登录并校验根为 LVM ext4、仅监听 22、无 snapd、静态 IP 生效等。
 
 构建产物（artifact `os-base-iso-<sha>`）：
 
 | 文件 | 说明 |
 |---|---|
-| `xbits-os-base-26.04-amd64.iso` | UEFI live ISO（El Torito + FAT ESP 结构与内容校验；真实启动验证见已知待补项） |
+| `xbits-os-base-26.04-amd64.iso` | UEFI live ISO（El Torito + FAT ESP 结构与内容校验；真实启动见 FP-18/FP-19 的 QEMU 任务） |
 | `xbits-os-base-26.04-amd64.iso.sha256` | ISO 校验值 |
 | `package-manifest.txt` | 镜像内全部包与版本（FP-01 证据） |
 | `package-manifest-manual.txt` | 显式安装（手动标记）包清单 |
@@ -105,7 +112,7 @@ live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属
 | `kernel-capabilities-report.txt` | 内核能力基线逐项比对（FP-13 证据） |
 | `service-policy-report.txt` | systemd 单元 mask 状态 |
 | `iso-verification.txt` | ISO 体积/引导结构/squashfs/分层约束校验 |
-| `installer-layer-report.txt` | live/安装器层构成（snapd 版本、暂存 snap 清单、层体积） |
+| `installer-layer-report.txt` | live/安装器层构成（安装器模式、工具包、层体积） |
 | `build-iso.log` | 构建主日志（完整 build-iso.sh 输出） |
 | `iso-size.txt`、`build-report.txt` | 体积（含目标层/安装器层分项）与构建记录 |
 
@@ -113,9 +120,11 @@ live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属
 
 - UEFI only（取消老 BIOS/CSM）；无 Secure Boot、无磁盘加密（用户决策）。
 - casper live 根文件系统（squashfs + zstd），内核为官方 `linux-image-generic`（D-01=a3）。
-- **安装器处于最小验证阶段**：live 层已携带 snapd + core24/subiquity snap，ISO 内含 autoinstall 与
-  install-sources 配置；本轮**不启动安装器、不做安装验证**（FP-08/FP-18/FP-19 后续阶段）。
-- 网络配置（netplan/DHCP）、SSH、AppArmor、审计属 FP-12/TASK-13；`base-packages.txt` 末尾记录了待引入项。
+- **安装器（路线 C）**：live 层内置自研安装器与 ttyS0 启动单元，安装过程离线（只读
+  `/cdrom/casper/filesystem.squashfs`）；CI 通过配置盘（卷标 `XBITSINSTALL`）无人值守安装，
+  再从安装后的磁盘引导验证 SSH 首次登录（FP-08/FP-18/FP-19）。
+- 网络配置：安装时由操作员输入静态 IP/CIDR、网关、DNS，安装器写入 netplan；
+  SSH 随安装启用，后续安全加固属 FP-12/TASK-13。`base-packages.txt` 末尾记录了待引入项。
 - 开机时间（FP-04）与空载内存（FP-05）需要在 R1/V1 上实测，Phase 2 由 CI 之外的基准机验收。
 
 ## 硬指标与门禁
@@ -131,8 +140,8 @@ live/安装环境允许为运行安装器携带 snapd、core24、subiquity，属
 
 | 事项 | 影响 | 说明 |
 |---|---|---|
-| 安装器启动与安装验证 | FP-08/FP-18/FP-19 | 已分层携带 snapd + core24/subiquity snap 与 autoinstall 配置；本轮不启动安装器、不做 QEMU 安装与首次登录（后续阶段） |
-| 真实引导验证（QEMU/物理机） | FP-02/FP-08 | 本期 CI 只做构建期校验与介质结构完整性校验（El Torito 目录 + efi.img 内 EFI/BOOT/BOOTX64.EFI 的 FAT/PE32+ 校验），不做实际启动；启动验证在 Phase 2 加入 |
+| 安装器与安装验证 | FP-08/FP-18/FP-19 | 路线 C 自研安装器（GPT+ESP+LVM+ext4，离线）；CI 用配置盘无人值守安装并验证首次登录。TCG 下耗时长属环境限制，失败会附串口证据 |
+| 真实引导验证（QEMU/物理机） | FP-02/FP-08 | 构建期做介质结构完整性校验；FP-18 已加入 QEMU UEFI 引导冒烟，物理机验证不在 CI 范围 |
 | 补丁来源（官方归档/ESM） | FP-09 | 当前构建期使用官方归档 + 安全源，长期源待产品确认 |
 | 硬件型号与 XDP 原生网卡 | FP-11/FP-14 | 决定固件子包裁剪与验证机型 |
 | 下游能力清单书面确认 | FP-13 | 清单内容已按规格第 5 节落地，待下游确认 |
