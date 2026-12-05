@@ -12,6 +12,8 @@
 # 仅允许在 CI 中由 root 执行；本地禁止运行。
 set -Eeuo pipefail
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
 ROOT_DIR=""
 WORK_DIR=""
 OUT_DIR=""
