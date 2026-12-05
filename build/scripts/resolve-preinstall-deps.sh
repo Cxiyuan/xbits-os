@@ -137,8 +137,8 @@ declare -A URL_OF=()
 # 文件名带 %3a，而 URL 里的文件名不含 epoch，不能用 URL basename）。
 URIS_FILE="$OUT_DIR/preinstall-deps-uris.txt"
 sed -n "s/^'\([^']*\)' \([^ ]*\) .*/\1 \2/p" "$DOWNLOAD_LOG" > "$URIS_FILE"
-while IFS= read -r url fname; do
-  [[ -n $fname ]] || continue
+while read -r url fname; do
+  [[ -n ${fname:-} ]] || continue
   URL_OF[$fname]=$url
 done < "$URIS_FILE"
 
