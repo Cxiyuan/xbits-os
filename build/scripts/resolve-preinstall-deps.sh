@@ -96,14 +96,14 @@ log "下游预装 deb：${#DOWNSTREAM[@]} 个，开始依赖闭包解析"
 
 # 目标 rootfs 内的临时路径（全部在打包前删除，不进入目标镜像）。
 CHROOT_DEBS=/var/tmp/xbits-resolve-debs
-CHROOT_DL_CACHE=/var/tmp/xbits-resolve-cache
+CHROOT_DL_CACHE=/var/tmp/xbits-resolve-cache/archives
 CHROOT_POOL=/var/tmp/xbits-offline-pool
 CHROOT_LISTS=/var/tmp/xbits-offline-apt-lists
 CHROOT_CACHE=/var/tmp/xbits-offline-apt-cache
 rm -rf "$ROOT_DIR$CHROOT_DEBS" "$ROOT_DIR$CHROOT_DL_CACHE" "$ROOT_DIR$CHROOT_POOL" \
   "$ROOT_DIR$CHROOT_LISTS" "$ROOT_DIR$CHROOT_CACHE"
 mkdir -p "$ROOT_DIR$CHROOT_DEBS" \
-  "$ROOT_DIR$CHROOT_DL_CACHE/archives/partial" \
+  "$ROOT_DIR$CHROOT_DL_CACHE/partial" \
   "$ROOT_DIR$CHROOT_POOL" \
   "$ROOT_DIR$CHROOT_LISTS/partial" \
   "$ROOT_DIR$CHROOT_CACHE/archives/partial"
@@ -129,7 +129,7 @@ chroot "$ROOT_DIR" apt-get -y -d --install-recommends \
   install "${CHROOT_PATHS[@]}" >> "$DOWNLOAD_LOG" 2>&1 \
   || die "依赖下载失败（归档不可达或签名校验失败），详见 $DOWNLOAD_LOG"
 
-mapfile -t DEP_DEBS < <(find "$ROOT_DIR$CHROOT_DL_CACHE/archives" -maxdepth 1 -type f -name '*.deb' | sort)
+mapfile -t DEP_DEBS < <(find "$ROOT_DIR$CHROOT_DL_CACHE" -maxdepth 1 -type f -name '*.deb' | sort)
 log "下载缺失依赖：${#DEP_DEBS[@]} 个"
 
 declare -A URL_OF=()
@@ -175,6 +175,7 @@ SIM_OPTS=(
   -o "Dir::State::Lists=$CHROOT_LISTS"
   -o "Dir::Cache=$CHROOT_CACHE"
   -o "APT::Get::List-Cleanup=0"
+  -o "Acquire::Languages=none"
 )
 chroot "$ROOT_DIR" apt-get "${SIM_OPTS[@]}" update >> "$SIM_LOG" 2>&1 \
   || die "本地离线池 apt-get update 失败"
