@@ -140,6 +140,12 @@ while IFS=$'\t' read -r rel target; do
   if [[ $resolved != "$ROOT_ABS" && $resolved != "$ROOT_ABS"/* ]]; then
     die "符号链接越界: $rel -> $target"
   fi
+  resolved_rel=${resolved#"$ROOT_ABS"/}
+  # 最终解析目标必须是预装文件集合内的普通文件；不允许借道池内非预装路径
+  # （例如 opt/xbits/foo -> ../../etc/passwd 解析到池内 etc/passwd 但不在集合）。
+  if ! grep -qxF "$resolved_rel" "$TMP_DIR/manifest_files"; then
+    die "符号链接目标不在预装文件集合内: $rel -> $target（解析到 $resolved_rel）"
+  fi
   [[ -L "$ROOT_ABS/$rel" ]] || die "清单链接不存在: $rel"
   actual_target=$(readlink -- "$ROOT_ABS/$rel")
   [[ $actual_target == "$target" ]] || die "符号链接目标不匹配: $rel -> $actual_target（清单 $target）"

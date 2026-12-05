@@ -100,7 +100,11 @@ trap 'rm -f "$SUM_TMP" "$LINK_TMP" "$MODE_TMP"' EXIT
 files=0
 symlinks=0
 bytes=0
+declare -A FILE_SET=()
+declare -A SYMLINK_TARGETS=()
+SYMLINK_RELS=()
 
+# 第一遍：普通文件（建立 FILE_SET），目录跳过，符号链接暂存（需等文件集合完整）。
 while IFS= read -r -d '' abs; do
   rel=${abs#"$SOURCE"/}
   top=${rel%%/*}
@@ -120,15 +124,8 @@ while IFS= read -r -d '' abs; do
     [[ -n $target ]] || die "空符号链接目标: $rel"
     [[ $target != /* ]] || die "拒绝绝对符号链接: $rel -> $target"
     [[ $target != *$'\n'* && $target != *$'\t'* ]] || die "符号链接目标含换行/制表符: $rel"
-    link_dir=$(dirname -- "$abs")
-    resolved=$(realpath -m -- "$link_dir/$target") || die "无法解析符号链接: $rel"
-    if [[ $resolved != "$SOURCE" && $resolved != "$SOURCE"/* ]]; then
-      die "符号链接越界（指向预装树之外）: $rel -> $target"
-    fi
-    mkdir -p -- "$ISO_DIR/$(dirname -- "$rel")"
-    cp -a -- "$abs" "$ISO_DIR/$rel" || die "复制符号链接失败: $rel"
-    printf '%s\t%s\n' "$rel" "$target" >> "$LINK_TMP"
-    symlinks=$((symlinks + 1))
+    SYMLINK_RELS+=("$rel")
+    SYMLINK_TARGETS[$rel]=$target
   elif [[ -f $abs ]]; then
     mode=$(stat -c '%a' "$abs") || die "无法读取权限: $rel"
     if (( 8#$mode & 8#111 )); then
@@ -141,12 +138,32 @@ while IFS= read -r -d '' abs; do
     sum=$(sha256sum -- "$abs" | awk '{ print $1 }')
     printf '%s  %s\n' "$sum" "$rel" >> "$SUM_TMP"
     printf '%s %s\n' "$out_mode" "$rel" >> "$MODE_TMP"
+    FILE_SET[$rel]=1
     bytes=$(( bytes + $(stat -c '%s' "$abs") ))
     files=$((files + 1))
   else
     die "拒绝特殊文件（设备/fifo/socket）: $rel"
   fi
 done < <(find "$SOURCE" -mindepth 1 -print0 | sort -z)
+
+# 第二遍：符号链接。解析后的最终目标必须在预装文件集合内（不允许借道预装树内
+# 非预装路径指向系统文件，例如 ../../etc/passwd）。
+for rel in "${SYMLINK_RELS[@]}"; do
+  target=${SYMLINK_TARGETS[$rel]}
+  link_dir=$(dirname -- "$SOURCE/$rel")
+  resolved=$(realpath -m -- "$link_dir/$target") || die "无法解析符号链接: $rel"
+  if [[ $resolved != "$SOURCE" && $resolved != "$SOURCE"/* ]]; then
+    die "符号链接越界（指向预装树之外）: $rel -> $target"
+  fi
+  resolved_rel=${resolved#"$SOURCE"/}
+  if [[ -z ${FILE_SET[$resolved_rel]:-} ]]; then
+    die "符号链接目标不在预装文件集合内（可能指向系统路径）: $rel -> $target（解析到 $resolved_rel）"
+  fi
+  mkdir -p -- "$ISO_DIR/$(dirname -- "$rel")"
+  cp -a -- "$SOURCE/$rel" "$ISO_DIR/$rel" || die "复制符号链接失败: $rel"
+  printf '%s\t%s\n' "$rel" "$target" >> "$LINK_TMP"
+  symlinks=$((symlinks + 1))
+done
 
 if (( files > 0 )); then
   sort -k2 -o "$SUM_TMP" "$SUM_TMP"
