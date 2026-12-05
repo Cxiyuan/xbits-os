@@ -670,7 +670,7 @@ check_preinstall_and_selftest() {
   [[ -f $resolve_script ]] || fail "缺少 resolve-preinstall-deps.sh"
   for needle in 'apt-get' '--print-uris' '--install-recommends' 'dpkg-scanpackages' \
     'MANIFEST.txt' 'FORBIDDEN_LIST'; do
-    if ! grep -qF "$needle" "$resolve_script"; then
+    if ! grep -qF -- "$needle" "$resolve_script"; then
       fail "resolve-preinstall-deps.sh 缺少 '$needle'"
     fi
   done
@@ -683,9 +683,9 @@ check_preinstall_and_selftest() {
     fi
   done
 
-  for needle in 'xbits-preinstall-selftest' 'preinstall-deps' 'hello' 'xxd' \
+  for needle in 'xbits-preinstall-selftest' 'preinstall deps' 'hello' 'xxd' \
     'target-forbidden 复验通过' 'XDP_NATIVE_VETH_DETACH_OK' 'ebpf-selftest.log'; do
-    if ! grep -qF "$needle" "$qemu"; then
+    if ! grep -qF -- "$needle" "$qemu"; then
       fail "qemu-install-login.sh 缺少 '$needle'"
     fi
   done
