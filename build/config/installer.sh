@@ -363,6 +363,53 @@ EOF
   log "root 口令已设置（来自安装器层哈希，未记录明文）"
 }
 
+install_preinstall_debs() {
+  # 预装 deb 通道：ISO 内 /cdrom/xbits/preinstall/*.deb 一次性离线安装。
+  # 空输入（没有 deb）是正常情形；任何安装/依赖失败都必须显式中止。
+  local src=/cdrom/xbits/preinstall
+  local stage=/var/tmp/xbits-preinstall
+  local -a debs=()
+  mapfile -t debs < <(find "$src" -maxdepth 1 -type f -name '*.deb' -print 2>/dev/null | sort)
+  if (( ${#debs[@]} == 0 )); then
+    log "未提供预装 deb（空输入，跳过）"
+    return 0
+  fi
+  log "安装预装 deb：${#debs[@]} 个（离线，一次性 dpkg -i）"
+
+  rm -rf "$TARGET$stage"
+  mkdir -p "$TARGET$stage"
+  cp -- "${debs[@]}" "$TARGET$stage/"
+  # chroot 内阻止维护脚本启动服务（标准 chroot 做法；不改变依赖检查语义）。
+  printf '#!/bin/sh\nexit 101\n' > "$TARGET/usr/sbin/policy-rc.d"
+  chmod 0755 "$TARGET/usr/sbin/policy-rc.d"
+
+  local out="" rc=0 deb name version
+  out=$(chroot "$TARGET" /bin/sh -c "dpkg -i $stage/*.deb" 2>&1) || rc=$?
+  if (( rc != 0 )); then
+    printf '%s\n' "$out" >&2
+    log "dpkg -i 失败（rc=$rc），以下为未配置/依赖问题："
+    chroot "$TARGET" dpkg --audit >&2 || :
+    rm -f "$TARGET/usr/sbin/policy-rc.d"
+    rm -rf "$TARGET$stage"
+    fail "预装 deb 安装失败：依赖缺失或包冲突（未使用 --force-depends，未跳过）"
+  fi
+  printf '%s\n' "$out"
+  rm -f "$TARGET/usr/sbin/policy-rc.d"
+
+  # 记录并断言每个 deb 都已正确安装（防止“装了但未配置”的假成功）。
+  for deb in "${debs[@]}"; do
+    name=$(dpkg-deb -f "$deb" Package) || fail "无法读取预装包名: $deb"
+    version=$(dpkg-deb -f "$deb" Version) || fail "无法读取预装包版本: $deb"
+    if ! chroot "$TARGET" dpkg-query -W -f='${Status}' "$name" 2>/dev/null \
+      | grep -q 'install ok installed'; then
+      fail "预装包未正确安装: $name $version"
+    fi
+    log "预装包已安装: $name $version"
+  done
+  rm -rf "$TARGET$stage"
+  log "预装 deb 安装完成（${#debs[@]} 个，全部已配置）"
+}
+
 enable_ssh() {
   log "启用 SSH"
   # 目标层必须已安装 openssh-server；缺失说明 base-packages 配置有误。
@@ -572,6 +619,7 @@ main() {
   trap 'cleanup_chroot' EXIT
   write_netplan
   write_identity
+  install_preinstall_debs
   enable_ssh
   disable_live_only_units
   setup_lvm_initramfs

@@ -94,6 +94,28 @@ jobs:
       - name: 上游 26.04 归档可用性检查
         run: bash build/scripts/check-upstream-release.sh
 
+      - name: 生成合成预装 deb（验证预装通道）
+        # 仅在 CI 工作区生成，不入库；用于验证 build/preinstall -> ISO -> 安装器 dpkg -i 通道。
+        run: |
+          set -euo pipefail
+          pkgdir=$(mktemp -d)
+          mkdir -p "$pkgdir/DEBIAN" "$pkgdir/usr/share/xbits-preinstall-selftest"
+          cat > "$pkgdir/DEBIAN/control" <<'EOF'
+Package: xbits-preinstall-selftest
+Version: 1.0.0
+Architecture: all
+Maintainer: Xbits CI <ci@example.invalid>
+Section: misc
+Priority: optional
+Description: CI synthetic preinstall package for channel verification
+EOF
+          printf 'xbits-preinstall-channel-ok\n' > "$pkgdir/usr/share/xbits-preinstall-selftest/marker.txt"
+          chmod 0644 "$pkgdir/usr/share/xbits-preinstall-selftest/marker.txt"
+          mkdir -p build/preinstall
+          dpkg-deb --build --root-owner-group "$pkgdir" \
+            build/preinstall/xbits-preinstall-selftest_1.0.0_all.deb
+          dpkg-deb --info build/preinstall/xbits-preinstall-selftest_1.0.0_all.deb
+
       - name: 安装构建依赖
         run: |
           sudo apt-get update
@@ -111,7 +133,10 @@ jobs:
             wget \
             ca-certificates \
             curl \
-            openssl
+            openssl \
+            clang \
+            llvm \
+            linux-libc-dev
 
       - name: 安装目标发行版 debootstrap 与密钥环
         # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
@@ -298,6 +323,7 @@ jobs:
             out/qemu-install/install-serial.log
             out/qemu-install/login-serial.log
             out/qemu-install/login-evidence.txt
+            out/qemu-install/ebpf-selftest.log
             out/qemu-install/qemu-install-login.txt
             out/qemu-install/install-login.log
           if-no-files-found: warn

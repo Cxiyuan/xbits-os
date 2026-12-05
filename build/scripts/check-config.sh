@@ -600,6 +600,69 @@ check_installer_layer() {
   fi
 }
 
+check_preinstall_and_selftest() {
+  local pre="$PROJECT_DIR/preinstall"
+  local src="$PROJECT_DIR/selftest/xdp_min.c"
+  local selftest_script="$PROJECT_DIR/selftest/ebpf-selftest.sh"
+  local installer="$CONFIG_DIR/installer.sh"
+  local build_iso="$SCRIPT_DIR/build-iso.sh"
+  local qemu="$SCRIPT_DIR/qemu-install-login.sh"
+  local deb count=0
+
+  [[ -d $pre ]] || fail "缺少预装包目录: build/preinstall"
+  [[ -f "$pre/README.md" ]] || fail "缺少预装包说明: build/preinstall/README.md"
+  if compgen -G "$pre/*.deb" >/dev/null; then
+    for deb in "$pre"/*.deb; do
+      [[ -f $deb ]] || continue
+      if ! dpkg-deb --info "$deb" >/dev/null 2>&1; then
+        fail "预装 deb 格式非法: $deb"
+      fi
+      count=$((count + 1))
+    done
+    info "preinstall: $count 个 deb（dpkg-deb 格式校验通过）"
+  else
+    info "preinstall: 无 deb（空输入，构建时跳过）"
+  fi
+
+  [[ -f $src ]] || fail "缺少 XDP 自测源码: build/selftest/xdp_min.c"
+  if ! grep -q 'SEC("xdp")' "$src"; then
+    fail "xdp_min.c 缺少 SEC(\"xdp\") 程序入口"
+  fi
+  [[ -f $selftest_script ]] || fail "缺少目标侧自测脚本: build/selftest/ebpf-selftest.sh"
+  for needle in 'bpftool prog load' 'xdpgeneric' 'XDP_NATIVE_VETH_OK' 'EBPF_SELFTEST_OK'; do
+    if ! grep -qF "$needle" "$selftest_script"; then
+      fail "ebpf-selftest.sh 缺少 '$needle'"
+    fi
+  done
+  if ! grep -qx 'bpftool' <(list_tokens "$CONFIG_DIR/base-packages.txt"); then
+    fail "base-packages 缺少 bpftool（eBPF/XDP 自测依赖）"
+  fi
+
+  if ! grep -q 'dpkg -i' "$installer"; then
+    fail "installer.sh 缺少预装 deb 安装逻辑（dpkg -i）"
+  fi
+  if grep -q -- '--force-depends' "$installer"; then
+    fail "installer.sh 使用了 --force-depends（禁止绕过依赖）"
+  fi
+  if ! grep -q 'install_preinstall_debs' "$installer"; then
+    fail "installer.sh 未调用 install_preinstall_debs"
+  fi
+
+  for needle in 'xbits/preinstall' 'SHA256SUMS' 'usr/lib/xbits/selftest/xdp_min.o'; do
+    if ! grep -qF "$needle" "$build_iso"; then
+      fail "build-iso.sh 缺少 '$needle'"
+    fi
+  done
+  [[ -f "$SCRIPT_DIR/build-ebpf-selftest.sh" ]] || fail "缺少 build-ebpf-selftest.sh"
+
+  for needle in 'xbits-preinstall-selftest' 'PREINSTALL' 'ebpf-selftest.log' 'EBPF_SELFTEST_OK'; do
+    if ! grep -qF "$needle" "$qemu"; then
+      fail "qemu-install-login.sh 缺少 '$needle'"
+    fi
+  done
+  info "preinstall/eBPF: 目录、deb 格式、自测对象与 CI 断言齐备"
+}
+
 check_scripts() {
   local script hit pattern rc scan_tmp scan_file
   local -a scan_files=()
@@ -660,6 +723,7 @@ check_kernel_modules
 check_listen_ports
 check_file_endings
 check_installer_layer
+check_preinstall_and_selftest
 check_scripts
 
 if (( FAILURES > 0 )); then
