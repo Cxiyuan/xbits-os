@@ -417,13 +417,13 @@ if (( SELFTEST_RC != 0 )); then
   tail -n 60 "$EBPF_LOG" >&2 2>/dev/null || :
   die "eBPF/XDP 自测失败（rc=$SELFTEST_RC）；详见 $EBPF_LOG"
 fi
-for marker in FEATURE_PROBE_OK PROG_LOAD_OK XDP_ATTACH_OK XDP_DETACH_OK \
-  XDP_NATIVE_VETH_OK EBPF_SELFTEST_OK; do
+for marker in FEATURE_PROBE_OK PROG_LOAD_OK XDP_NATIVE_VETH_OK \
+  XDP_NATIVE_VETH_DETACH_OK EBPF_SELFTEST_OK; do
   if ! grep -q "$marker" "$EBPF_LOG"; then
     die "eBPF 自测缺少标记: $marker（详见 $EBPF_LOG）"
   fi
 done
-log "eBPF/XDP 自测通过（bpftool feature/load、XDP 挂载/卸载、native veth）"
+log "eBPF/XDP 自测通过（veth native XDP 挂载/卸载为验收项；lo generic 仅信息项）"
 
 sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
   -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
@@ -486,6 +486,8 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     else
       echo PREINSTALL_MARKER_MISSING
     fi
+    echo "=== preinstall deps ==="
+    dpkg-query -W -f="\${Package} \${Version} \${Status}\n" hello xxd 2>/dev/null || echo PREINSTALL_DEPS_MISSING
     echo "=== disk ==="
     lsblk -b -o NAME,SIZE,TYPE,PTTYPE,PARTTYPENAME,FSTYPE,MOUNTPOINTS
   ' > "$EVIDENCE" 2>&1 || die "证据采集失败（SSH 命令返回非零）；详见 $EVIDENCE"
@@ -517,6 +519,8 @@ DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DN
 ID_LINE=$(awk '/=== id ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ID_LINE=""
 PREINSTALL_LINES=$(awk '/=== preinstall package ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
   || PREINSTALL_LINES=""
+PREINSTALL_DEPS_LINES=$(awk '/=== preinstall deps ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
+  || PREINSTALL_DEPS_LINES=""
 DISK_LINES=$(awk '/=== disk ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DISK_LINES=""
 
 NETPLAN="no"
@@ -555,8 +559,9 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
   printf 'login_user: root\n'
   printf 'ssh_login_id: %s\n' "${ID_LINE:-unknown}"
   printf 'preinstall_package: %s\n' "$(printf '%s' "$PREINSTALL_LINES" | head -1)"
+  printf 'preinstall_deps: %s\n' "$(printf '%s' "$PREINSTALL_DEPS_LINES" | tr '\n' ';')"
   printf 'ebpf_selftest: pass\n'
-  printf 'ebpf_selftest_markers: FEATURE_PROBE_OK,PROG_LOAD_OK,XDP_ATTACH_OK,XDP_DETACH_OK,XDP_NATIVE_VETH_OK,EBPF_SELFTEST_OK\n'
+  printf 'ebpf_selftest_markers: FEATURE_PROBE_OK,PROG_LOAD_OK,XDP_NATIVE_VETH_OK,XDP_NATIVE_VETH_DETACH_OK,EBPF_SELFTEST_OK\n'
   printf 'ssh_host_fingerprint: %s\n' "$SSH_FP"
   printf 'failed_units: %s\n' "${FAILED_LIST:-none}"
   printf 'listen_ports: %s\n' "${PORTS:-none}"
@@ -592,6 +597,18 @@ if ! printf '%s' "$PREINSTALL_LINES" | grep -qE 'xbits-preinstall-selftest .* in
 fi
 if ! printf '%s' "$PREINSTALL_LINES" | grep -qx 'xbits-preinstall-channel-ok'; then
   die "预装包标记文件内容不符: $(printf '%s' "$PREINSTALL_LINES" | tr '\n' ' ')"
+fi
+if printf '%s' "$PREINSTALL_DEPS_LINES" | grep -q 'PREINSTALL_DEPS_MISSING'; then
+  die "自动补齐的依赖包未安装: $(printf '%s' "$PREINSTALL_DEPS_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s' "$PREINSTALL_DEPS_LINES" | grep -qE 'hello .* install ok installed'; then
+  die "依赖包 hello 未正确安装: $(printf '%s' "$PREINSTALL_DEPS_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s' "$PREINSTALL_DEPS_LINES" | grep -qE 'xxd .* install ok installed'; then
+  die "Recommends 依赖包 xxd 未正确安装: $(printf '%s' "$PREINSTALL_DEPS_LINES" | tr '\n' ' ')"
+fi
+if ! grep -qF 'target-forbidden 复验通过' "$INSTALL_LOG"; then
+  die "安装器未完成预装 deb 后的 target-forbidden 复验"
 fi
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"

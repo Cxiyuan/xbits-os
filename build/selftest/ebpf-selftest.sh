@@ -29,22 +29,29 @@ rm -f /sys/fs/bpf/xbits_xdp_selftest
 bpftool prog load "$OBJ" /sys/fs/bpf/xbits_xdp_selftest type xdp
 echo "PROG_LOAD_OK"
 
-echo "=== xdp attach lo (generic/skb; loopback 无 native 钩子) ==="
-ip link set dev lo xdpgeneric obj "$OBJ" sec xdp
-ip -details link show dev lo
-echo "XDP_ATTACH_OK"
+# FP-21 验收只要求 veth native XDP；lo 的 generic 仅作信息项，不影响通过判定
+# （loopback 驱动没有 native XDP 钩子）。
+echo "=== [info] xdp attach lo (generic/skb，非验收项) ==="
+if ip link set dev lo xdpgeneric obj "$OBJ" sec xdp; then
+  ip -details link show dev lo
+  echo "XDP_LO_GENERIC_INFO_OK"
+  if ip link set dev lo xdpgeneric off; then
+    echo "XDP_LO_GENERIC_DETACH_INFO_OK"
+  else
+    echo "XDP_LO_GENERIC_DETACH_INFO_FAILED"
+  fi
+else
+  echo "XDP_LO_GENERIC_INFO_UNSUPPORTED"
+fi
 
-echo "=== xdp detach lo ==="
-ip link set dev lo xdpgeneric off
-echo "XDP_DETACH_OK"
-
-echo "=== native xdp on veth (native 驱动路径) ==="
+echo "=== native xdp on veth (验收项) ==="
 ip link add xbits-xdp0 type veth peer name xbits-xdp1
 ip link set xbits-xdp0 up
 ip link set dev xbits-xdp0 xdp obj "$OBJ" sec xdp
 ip -details link show dev xbits-xdp0
 echo "XDP_NATIVE_VETH_OK"
 ip link set dev xbits-xdp0 xdp off
+echo "XDP_NATIVE_VETH_DETACH_OK"
 ip link del xbits-xdp0
 
 echo "=== prog show pinned ==="

@@ -68,7 +68,6 @@ done
 [[ -f $TSV_FILE ]] || die "内核能力清单不存在: $TSV_FILE"
 
 UBUNTU_RELEASE=$(profile_get "$PROFILE_FILE" UBUNTU_RELEASE)
-ISO_MAX_BYTES=$(profile_get "$PROFILE_FILE" ISO_MAX_BYTES)
 SQUASHFS_COMP=$(profile_get "$PROFILE_FILE" SQUASHFS_COMP)
 ISO_LAYERFS_PATH=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH)
 
@@ -78,10 +77,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 SIZE_BYTES=$(stat -c %s "$ISO_PATH")
 SIZE_MIB=$(( SIZE_BYTES / 1048576 ))
 printf 'ISO 文件: %s\n' "$ISO_PATH"
-printf 'ISO 大小: %s 字节 (%s MiB)，上限 %s 字节\n' "$SIZE_BYTES" "$SIZE_MIB" "$ISO_MAX_BYTES"
-if (( SIZE_BYTES > ISO_MAX_BYTES )); then
-  die "ISO 体积超限：$SIZE_BYTES 字节 > $ISO_MAX_BYTES 字节（FP-03 硬指标）"
-fi
+# 体积仅记录，不设通过/失败门槛（用户决策：取消 1.5GiB 硬上限）。
+printf 'ISO 大小: %s 字节 (%s MiB)，无硬上限（仅记录）\n' "$SIZE_BYTES" "$SIZE_MIB"
 
 SHA256=$(sha256sum "$ISO_PATH" | awk '{ print $1 }')
 printf 'SHA256: %s\n' "$SHA256"
@@ -142,30 +139,56 @@ for artifact in vmlinuz initrd filesystem.squashfs installer-layer.squashfs disk
   [[ -s "$TMP_DIR/$artifact" ]] || die "ISO 缺少或内容为空: $artifact"
 done
 
-# 预装 deb 通道：有 deb 时校验 SHA256SUMS 与包格式；无 deb 时为空输入。
-PREINSTALL_TMP="$TMP_DIR/preinstall"
-PREINSTALL_FOUND="no"
-if xorriso -osirrox on -indev "$ISO_PATH" -find /xbits/preinstall -type f 2>/dev/null \
-  | grep -q '/xbits/preinstall/'; then
-  PREINSTALL_FOUND="yes"
-fi
-if [[ $PREINSTALL_FOUND == "yes" ]]; then
-  xorriso -osirrox on -indev "$ISO_PATH" -extract /xbits/preinstall "$PREINSTALL_TMP" \
-    >/dev/null 2>&1 || die "无法从 ISO 提取预装 deb 目录"
-  [[ -f "$PREINSTALL_TMP/SHA256SUMS" ]] || die "预装目录缺少 SHA256SUMS"
-  PREINSTALL_COUNT=0
+# 预装 deb 池（下游 preinstall + 自动补齐 preinstall-deps）：逐项 SHA256/格式校验，
+# 并断言 ISO 内 deb 集合与 SHA256SUMS 完全一致（不允许未列入清单的额外 deb）。
+for pool in preinstall preinstall-deps; do
+  POOL_TMP="$TMP_DIR/$pool"
+  POOL_FOUND="no"
+  if xorriso -osirrox on -indev "$ISO_PATH" -find "/xbits/$pool" -type f 2>/dev/null \
+    | grep -q "/xbits/$pool/"; then
+    POOL_FOUND="yes"
+  fi
+  if [[ $POOL_FOUND != "yes" ]]; then
+    printf '预装池 %s: 无（空输入）\n' "$pool"
+    continue
+  fi
+  xorriso -osirrox on -indev "$ISO_PATH" -extract "/xbits/$pool" "$POOL_TMP" \
+    >/dev/null 2>&1 || die "无法从 ISO 提取预装池: $pool"
+  [[ -f "$POOL_TMP/SHA256SUMS" ]] || die "预装池缺少 SHA256SUMS: $pool"
+  if [[ $pool == "preinstall-deps" && ! -f "$POOL_TMP/MANIFEST.txt" ]]; then
+    die "依赖池缺少 MANIFEST.txt（名称/版本/SHA256/来源）"
+  fi
+  POOL_COUNT=0
   while read -r want_sum want_name; do
     [[ -n $want_sum && -n $want_name ]] || continue
-    deb_file="$PREINSTALL_TMP/$want_name"
-    [[ -f $deb_file ]] || die "预装列表中的 deb 缺失: $want_name"
+    deb_file="$POOL_TMP/$want_name"
+    [[ -f $deb_file ]] || die "预装清单中的 deb 缺失: $pool/$want_name"
     actual_sum=$(sha256sum "$deb_file" | awk '{ print $1 }')
-    [[ $actual_sum == "$want_sum" ]] || die "预装 deb 校验和不匹配: $want_name"
-    dpkg-deb --info "$deb_file" >/dev/null 2>&1 || die "预装 deb 格式非法: $want_name"
-    PREINSTALL_COUNT=$((PREINSTALL_COUNT + 1))
-  done < "$PREINSTALL_TMP/SHA256SUMS"
-  printf '预装 deb: %s 个（SHA256 与 dpkg-deb 格式校验通过）\n' "$PREINSTALL_COUNT"
-else
-  printf '预装 deb: 无（空输入）\n'
+    [[ $actual_sum == "$want_sum" ]] || die "预装 deb 校验和不匹配: $pool/$want_name"
+    dpkg-deb --info "$deb_file" >/dev/null 2>&1 || die "预装 deb 格式非法: $pool/$want_name"
+    POOL_COUNT=$((POOL_COUNT + 1))
+  done < "$POOL_TMP/SHA256SUMS"
+  # AUD-P3-03：集合必须完全一致（无未列入清单的 deb）。
+  POOL_MANIFEST_NAMES=$(awk 'NF >= 2 { print $2 }' "$POOL_TMP/SHA256SUMS" | sort)
+  POOL_ACTUAL_NAMES=$(find "$POOL_TMP" -maxdepth 1 -type f -name '*.deb' -printf '%f\n' | sort)
+  if [[ $POOL_MANIFEST_NAMES != "$POOL_ACTUAL_NAMES" ]]; then
+    die "预装池 $pool 的 deb 集合与 SHA256SUMS 不一致（存在未列入清单的 deb）"
+  fi
+  printf '预装池 %s: %s 个（SHA256、格式、集合一致性校验通过）\n' "$pool" "$POOL_COUNT"
+done
+
+# 自动补齐依赖的审计清单（名称/版本/SHA256/来源），必须与 deb 数量一致。
+if [[ -f "$TMP_DIR/preinstall-deps/MANIFEST.txt" ]]; then
+  MANIFEST_LINES=$(grep -c . "$TMP_DIR/preinstall-deps/MANIFEST.txt") || MANIFEST_LINES=0
+  DEPS_DEB_COUNT=$(find "$TMP_DIR/preinstall-deps" -maxdepth 1 -type f -name '*.deb' | wc -l)
+  if (( MANIFEST_LINES != DEPS_DEB_COUNT )); then
+    die "preinstall-deps/MANIFEST.txt 条目($MANIFEST_LINES)与依赖 deb 数($DEPS_DEB_COUNT)不一致"
+  fi
+  if awk 'NF != 4 { bad = 1 } END { exit bad ? 1 : 0 }' "$TMP_DIR/preinstall-deps/MANIFEST.txt"; then
+    printf '依赖清单: %s 条（名称/版本/SHA256/来源齐全）\n' "$MANIFEST_LINES"
+  else
+    die "preinstall-deps/MANIFEST.txt 存在非 4 字段行"
+  fi
 fi
 
 KERNEL_BYTES=$(stat -c %s "$TMP_DIR/vmlinuz")
@@ -241,10 +264,20 @@ unsquashfs -ll "$TMP_DIR/installer-layer.squashfs" > "$TMP_DIR/installer.list" \
 # 路线 C：安装器启动链必须随层交付，否则 live 环境不会真正启动自研安装器。
 for artifact in \
   '/usr/lib/xbits/installer.sh' \
+  '/usr/lib/xbits/verify-target-clean.sh' \
+  '/usr/lib/xbits/target-forbidden.txt' \
   '/etc/systemd/system/xbits-installer.service' \
   '/etc/systemd/system/multi-user.target.wants/xbits-installer.service'; do
   if ! grep -qF "$artifact" "$TMP_DIR/installer.list"; then
-    die "安装器层缺少启动链文件: $artifact"
+    die "安装器层缺少启动链/校验文件: $artifact"
+  fi
+done
+# 安装期校验用的清单/脚本只能存在于安装器层，不得进入目标系统运行态。
+for artifact in \
+  '/usr/lib/xbits/verify-target-clean.sh' \
+  '/usr/lib/xbits/target-forbidden.txt'; do
+  if grep -qF "squashfs-root$artifact" "$TMP_DIR/squashfs.list"; then
+    die "目标系统层包含安装期校验文件（不应暴露给运行态）: $artifact"
   fi
 done
 # 安装器层不得出现 overlay whiteout（字符设备），否则层内容不可信。
@@ -275,5 +308,5 @@ unsquashfs -cat "$TMP_DIR/filesystem.squashfs" "boot/config-$KERNEL_VERSION" > "
   || die "squashfs 中无法读取内核配置"
 bash "$SCRIPT_DIR/verify-kernel-capabilities.sh" --config "$TMP_DIR/kernel-config" --tsv "$TSV_FILE"
 
-printf '\nISO 校验通过：大小 %s MiB（上限 %s MiB），SHA256 %s\n' \
-  "$SIZE_MIB" "$(( ISO_MAX_BYTES / 1048576 ))" "$SHA256"
+printf '\nISO 校验通过：大小 %s MiB（仅记录，无硬上限），SHA256 %s\n' \
+  "$SIZE_MIB" "$SHA256"

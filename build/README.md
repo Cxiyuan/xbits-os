@@ -6,7 +6,7 @@
 当前阶段交付（对应 FP-01 / FP-02 / FP-13 与 Phase 2 的 FP-08 / FP-18 / FP-19）：
 
 1. 机器可读的裁剪清单（软件包、默认服务、监听端口、内核模块）与内核能力保留基线（`build/config/`）。
-2. GitHub Actions 自动构建可校验的基础 ISO，含体积门禁与完整性校验。
+2. GitHub Actions 自动构建可校验的基础 ISO，记录体积并执行完整性校验。
 3. 仓库骨架、构建入口脚本与本说明。
 
 ## 目录结构
@@ -15,7 +15,7 @@
 build/
 ├── README.md                        本文件
 ├── config/
-│   ├── iso-profile.conf             构建 profile（发行版、源、卷标、体积上限、压缩）
+│   ├── iso-profile.conf             构建 profile（发行版、源、卷标、压缩；体积仅记录）
 │   ├── base-packages.txt            保留清单（显式安装，--no-install-recommends）
 │   ├── package-remove.txt           禁止存在清单（安装后 purge，结束前断言不存在）
 │   ├── service-disable.txt          需要 mask 的 systemd 单元
@@ -33,6 +33,8 @@ build/
     ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> 分层 squashfs -> UEFI ISO -> 校验
     ├── build-installer-layer.sh     构建 live/安装器增量层（overlayfs，目标系统不被修改）
     ├── build-ebpf-selftest.sh       用 clang -target bpf 编译最小 XDP 对象
+    ├── resolve-preinstall-deps.sh   预装 deb 依赖闭包解析/官方归档下载/离线模拟安装
+    ├── negative-preinstall-test.sh  缺依赖 deb 负向测试（必须安装失败）
     ├── verify-target-clean.sh       目标层禁用组件校验（构建期与产物期共用，AUD-5）
     ├── qemu-boot-smoke.sh           QEMU UEFI 引导冒烟（FP-18，无 KVM 时 TCG 降级）
     ├── qemu-install-login.sh        QEMU 安装 + 首次登录验证（FP-19）
@@ -80,22 +82,26 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
   Secret `ROOT_PASSWORD`，构建期用 `openssl passwd -6 -stdin` 生成 SHA-512 crypt 哈希，
   **仅哈希**写入安装器层 `/etc/xbits/root-password-hash`（0400 root），ISO 内无明文。
   所有设备共用同一 root 口令（已知风险，部署后应立即修改）。
-- 预装 deb 通道：下游把 deb 放到 `build/preinstall/`（不提交；`*.deb` 已忽略），构建期复制到
-  ISO 的 `/xbits/preinstall/` 并生成 `SHA256SUMS`；安装器在目标 chroot 内对全部 deb 一次性
-  `dpkg -i` 离线安装，**依赖缺失即显式失败**（不使用 `--force-depends`、不跳过）。
-  deb 体积计入 ISO 1.5GiB 预算；CI 会用合成测试 deb 验证整条通道。
+- 预装 deb 通道：下游把**真实 deb 提交到** `build/preinstall/`；构建期复制到 ISO 的
+  `/xbits/preinstall/` 并生成 `SHA256SUMS`。构建期会解析每个 deb 的
+  `Depends/Pre-Depends/Recommends`，以目标 rootfs 已安装包判断满足项；缺失依赖从官方
+  26.04 归档下载（apt 签名校验），放入 `/xbits/preinstall-deps/` 并记录名称/版本/SHA256/来源，
+  随后用本地离线池做一次模拟安装，断言零未满足依赖，否则构建失败。安装器在目标 chroot 内对
+  下游 deb + 依赖 deb 一次性 `dpkg -i` 离线安装，**依赖缺失即显式失败**（不做依赖强制、不跳过）；
+  安装后复验 `target-forbidden`（仅包/路径，不对下游程序套用端口策略）。
+  deb 体积仅记录，不设硬上限；CI 会用带真实依赖的合成测试 deb 验证整条通道。
 - eBPF/XDP 自测：目标层预装 `bpftool`，构建期用 clang 编译 `build/selftest/xdp_min.c` 并安装到
   `/usr/lib/xbits/selftest/xdp_min.o`；CI 安装后执行 `bpftool feature probe kernel`、
-  `bpftool prog load`、lo 上挂载/卸载 XDP（loopback 无 native XDP 钩子，使用 generic/skb 模式），
-  并用临时 veth 对验证 native XDP 驱动路径。该自测只验证内核能力，不含下游抓包程序；
-  下游抓包程序的运行态验证不在本项目范围（由下游团队以预装 deb 自行交付与验证）。
+  `bpftool prog load`，并在临时 **veth 上 native XDP 挂载/卸载（FP-21 验收项）**。
+  lo 的 generic XDP 仅作信息项（loopback 无 native XDP 钩子），不作为通过条件。
+  该自测只验证内核能力，不含下游抓包程序；下游抓包程序的运行态验证不在本项目范围。
 - 校验（构建期 + 产物期共用同一份 `target-forbidden.txt`，AUD-5）：
   - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；并断言目标层含
     netplan 与 sshd（安装后系统可用前提）。
   - 产物期：`verify-iso.sh` 对 ISO 内目标 squashfs 执行 `verify-target-clean.sh --squashfs`；
     断言安装器层含 `/usr/lib/xbits/installer.sh`、`xbits-installer.service` 及其启用链接。
 - `filesystem.size` 取打包后 `stat -c %s`（AUD-6）。
-- 如实测 ISO > 1.5 GiB：停止上报，不放宽指标、不删能力。
+- ISO 体积仅记录（字节/MiB 写入报告与 CI summary），不设通过/失败门槛。
 
 需求与验收文档位于仓库根目录 `design/`（仅本地保留，不入库）；测试用例位于 `test/`（测试 Agent 独占）。
 
@@ -113,15 +119,18 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
 
 1. `config-check`：软件包/服务/监听端口/内核模块清单格式与一致性、内核能力清单完整性、脚本与
    工作流的禁用模式扫描（含负向自检）、ShellCheck（含 `build/config/installer.sh`）。
-2. `build-iso`：生成合成测试 deb（仅 CI）-> 上游可用性检查 -> debootstrap/密钥环 ->
-   构建（含预装 deb 打包、clang 编译 XDP 自测对象）-> 校验 -> 上传 artifact。
+2. `build-iso`：生成合成测试 deb（含 Depends `hello` / Recommends `xxd`，仅 CI）->
+   上游可用性检查 -> debootstrap/密钥环 -> 依赖闭包解析（官方归档下载 + 离线模拟安装）->
+   构建（预装 deb/依赖池打包、clang 编译 XDP 自测对象）-> 校验 -> 负向测试
+   （缺依赖 deb 必须安装失败）-> 上传 artifact。ISO 体积仅记录。
 3. `qemu-smoke`（FP-18）：QEMU UEFI 引导 ISO，串口必须出现自研安装器启动证据。
 4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`，仅磁盘/静态 IP）无人值守安装 ->
    从磁盘引导 -> 以 **root** 做串口控制台登录（双向串口 + python3 交互，断言 uid=0）与 SSH
    首次登录（`accept-new` 记录指纹，断言 uid=0）双重验证；校验 LVM ext4 根、ESP 512MiB、
    仅监听 TCP 22 且无 UDP、无 snapd、静态 IP/路由/DNS、host key 唯一性与权限、grub root、
-   dm-mod 可用性；并验证合成预装 deb 已安装（标记文件 + `dpkg` 状态）以及 eBPF/XDP 自测
-   （`bpftool feature probe`、`bpftool prog load`、lo generic XDP 挂载/卸载、veth native XDP）。
+   dm-mod 可用性；验证合成预装 deb 与自动补齐依赖（`hello`/`xxd`）已安装、安装日志含
+   `target-forbidden 复验通过`；eBPF 自测验收项为 veth native XDP 挂载/卸载
+   （`bpftool feature probe`、`bpftool prog load`；lo generic 仅信息项）。
 
 构建产物（artifact `os-base-iso-<sha>`）：
 
@@ -137,8 +146,11 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
 | `service-policy-report.txt` | systemd 单元 mask 状态 |
 | `iso-verification.txt` | ISO 体积/引导结构/squashfs/分层约束校验 |
 | `installer-layer-report.txt` | live/安装器层构成（安装器模式、工具包、层体积） |
+| `preinstall-deps-report.txt` | 下游 deb、自动补齐依赖（名称/版本/SHA256/来源）、模拟安装结果 |
+| `negative-preinstall-report.txt` | 缺依赖 deb 负向测试（dpkg 退出码与输出） |
+| `apt-download.log`、`apt-simulation.log` | 依赖下载与离线模拟安装日志 |
 | `build-iso.log` | 构建主日志（完整 build-iso.sh 输出） |
-| `iso-size.txt`、`build-report.txt` | 体积（含目标层/安装器层分项）与构建记录 |
+| `iso-size.txt`、`build-report.txt` | ISO 体积（仅记录，无硬上限）与构建记录 |
 
 ## 当前镜像形态与边界
 
@@ -153,7 +165,8 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
 
 ## 硬指标与门禁
 
-- ISO ≤ 1.5 GiB（1,610,612,736 字节）：`iso-profile.conf` 固定，`verify-iso.sh` 强制，构建失败即阻断。
+- ISO 体积：**仅记录**（字节/MiB 写入 `iso-size.txt`、校验报告与 CI summary），不设硬上限，
+  不因体积阻断构建。裁剪仍是目标，但不以体积阈值作为门禁。
 - 内核能力：`kernel-capabilities.tsv` 为禁止裁剪项。构建期在 rootfs 阶段校验符号与模块文件存在性；
   最终 squashfs 阶段只复验符号（该阶段 `m` 项的模块检查显示 `skipped`，因为产物由同一 rootfs 打包）。
 - 内核模块：`kernel-modules.txt` 在 rootfs 阶段执行，keep 项缺失或 remove 项残留即构建失败。
