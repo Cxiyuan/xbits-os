@@ -127,10 +127,11 @@ log "OVMF: $OVMF_CODE ${OVMF_VARS:+vars=$OVMF_VARS}"
 QEMU_RC=0
 timeout --signal=TERM --kill-after=60 "$TIMEOUT" qemu-system-x86_64 "${QEMU_ARGS[@]}" || QEMU_RC=$?
 
-# 判定：串口日志里必须出现 live/安装器启动证据。
+# 判定：串口日志里必须出现 live/自研安装器启动证据。
+# 冒烟阶段不挂配置盘，安装器会进入行式问答并阻塞在输入上（这正是预期证据）。
 # 慢（TCG）不判失败；只有「等满超时仍无任何引导迹象」才算失败。
 REACHED=""
-if grep -qE 'Subiquity|subiquity|Install|installer' "$SERIAL_LOG" 2>/dev/null; then
+if grep -qE '\[installer\]|Xbits OS Base 安装器' "$SERIAL_LOG" 2>/dev/null; then
   REACHED="installer"
 elif grep -qE 'login:|Ubuntu 26\.04' "$SERIAL_LOG" 2>/dev/null; then
   REACHED="login"

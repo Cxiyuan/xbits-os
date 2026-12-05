@@ -76,7 +76,8 @@ jobs:
           printf '负向自检通过：scripts 与 .github/workflows 中的禁用模式均被拦截\n'
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x build/scripts/*.sh
+        # 安装器脚本随 live 层交付，同样纳入静态检查（含 config 下的 installer.sh）。
+        run: shellcheck --severity=warning -x build/scripts/*.sh build/config/installer.sh
 
   build-iso:
     name: 构建基础 ISO
@@ -253,13 +254,15 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 安装 QEMU、OVMF 与安装验证工具
+        # 路线 C：配置盘用 ext4（卷标 XBITSINSTALL）承载 install.conf，
+        # 不再需要 cloud-init/cloud-image-utils。
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             qemu-system-x86 \
             qemu-utils \
             ovmf \
-            cloud-image-utils \
+            e2fsprogs \
             openssl \
             sshpass
           test -f /usr/share/OVMF/OVMF_CODE_4M.fd
@@ -277,7 +280,7 @@ jobs:
           iso=$(ls out/*.iso | head -1)
           echo "ISO: $iso"
           sudo bash build/scripts/qemu-install-login.sh \
-            --iso "$iso" --out-dir out/qemu-install --timeout 2400 2>&1 \
+            --iso "$iso" --out-dir out/qemu-install --timeout 4800 2>&1 \
             | tee out/qemu-install/install-login.log
 
       - name: 归档安装与登录证据

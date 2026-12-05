@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# 构建 live/安装器层（FP-08 / TASK-09）：以 overlayfs 只读挂载目标系统 rootfs，
-# 在 upperdir 中安装安装器专用软件包并暂存 Subiquity snap，只把增量打成独立 squashfs。
+# 构建 live/安装器层（FP-08 / TASK-09 路线 C：自研最小安装器）。
 #
 # 分层口径（PM 裁定，spec 0.3）：
 #   - lowerdir = 目标系统 rootfs（只读，构建前后内容不变）
-#   - upperdir = live/安装器层（snapd、subiquity snap 等只存在于此层）
-#   - 因此目标系统 squashfs（由 lowerdir 打出）不含 snapd，FP-01 约束不被放宽。
+#   - upperdir = live/安装器层（安装器脚本、分区/LVM/GRUB 工具只存在于此层）
+#   - 因此目标系统 squashfs（由 lowerdir 打出）不含 snapd 等禁用组件。
 #
 # 用法：build-installer-layer.sh --root DIR --work DIR --out-dir DIR \
-#         --packages FILE --snaps FILE --layer-name NAME
+#         --packages FILE --layer-name NAME [--config-dir DIR]
 # 产物：<out-dir>/<layer-name>、<out-dir>/installer-layer-report.txt
 # 仅允许在 CI 中由 root 执行；本地禁止运行。
 set -Eeuo pipefail
@@ -17,7 +16,6 @@ ROOT_DIR=""
 WORK_DIR=""
 OUT_DIR=""
 PACKAGES_FILE=""
-SNAPS_FILE=""
 LAYER_NAME=""
 CONFIG_DIR=""
 
@@ -32,13 +30,13 @@ die() {
 
 usage() {
   cat >&2 <<'EOF'
-用法: build-installer-layer.sh --root DIR --work DIR --out-dir DIR --packages FILE --snaps FILE --layer-name NAME
+用法: build-installer-layer.sh --root DIR --work DIR --out-dir DIR --packages FILE --layer-name NAME [--config-dir DIR]
   --root        目标系统 rootfs（作为 overlay lowerdir，只读）
   --work        安装器层构建中间目录（upper/work/merged）
   --out-dir     产物目录（installer squashfs 与报告）
   --packages    安装器专用 deb 包清单
-  --snaps       需要暂存的 snap 清单（name/id/revision/size/sha3-384/url）
   --layer-name  安装器层文件名（来自 iso-profile.conf 的 ISO_LAYERFS_PATH）
+  --config-dir  安装器脚本与单元所在目录（默认 ../config）
 EOF
 }
 
@@ -60,10 +58,6 @@ while (( $# > 0 )); do
       PACKAGES_FILE=${2:-}
       shift 2
       ;;
-    --snaps)
-      SNAPS_FILE=${2:-}
-      shift 2
-      ;;
     --layer-name)
       LAYER_NAME=${2:-}
       shift 2
@@ -82,37 +76,33 @@ while (( $# > 0 )); do
   esac
 done
 
-[[ -n $ROOT_DIR && -n $WORK_DIR && -n $OUT_DIR && -n $PACKAGES_FILE && -n $SNAPS_FILE && -n $LAYER_NAME ]] || {
+[[ -n $ROOT_DIR && -n $WORK_DIR && -n $OUT_DIR && -n $PACKAGES_FILE && -n $LAYER_NAME ]] || {
   usage
-  die "--root / --work / --out-dir / --packages / --snaps / --layer-name 均为必填"
+  die "--root / --work / --out-dir / --packages / --layer-name 均为必填"
 }
 [[ -d $ROOT_DIR ]] || die "目标 rootfs 不存在: $ROOT_DIR"
 [[ -f $PACKAGES_FILE ]] || die "安装器包清单不存在: $PACKAGES_FILE"
-[[ -f $SNAPS_FILE ]] || die "snap 清单不存在: $SNAPS_FILE"
 # 层名必须形如 filesystem.<suffix>.squashfs：casper 按点号回溯父层 filesystem.squashfs。
 if [[ ! $LAYER_NAME =~ ^filesystem\.[a-z0-9]+\.squashfs$ ]]; then
   die "非法层名 '$LAYER_NAME'（应形如 filesystem.installer.squashfs）"
 fi
-# 安装器启动单元与脚本必须随层交付，缺失则安装器无法运行。
 if [[ -z $CONFIG_DIR ]]; then
   CONFIG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../config" && pwd)
 fi
-for f in installer-bootstrap.sh xbits-installer-bootstrap.service xbits-subiquity.service \
-  snap.subiquity.subiquity-service.override.conf; do
-  [[ -f "$CONFIG_DIR/$f" ]] || die "缺少安装器启动文件: $CONFIG_DIR/$f"
+for f in installer.sh xbits-installer.service; do
+  [[ -f "$CONFIG_DIR/$f" ]] || die "缺少安装器文件: $CONFIG_DIR/$f"
 done
 if (( EUID != 0 )); then
   die "需要 root 权限执行（mount/chroot），请在 CI 中通过 sudo 运行"
 fi
 
-for cmd in mount umount chroot mksquashfs openssl curl stat awk sed sort find; do
+for cmd in mount umount chroot mksquashfs stat awk sed sort find; do
   command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
 done
 
 UPPER="$WORK_DIR/upper"
 OVERLAY_WORK="$WORK_DIR/work"
 MERGED="$WORK_DIR/merged"
-SNAP_STAGE="/var/lib/xbits-installer/snaps"
 LAYER_SQUASHFS="$OUT_DIR/$LAYER_NAME"
 REPORT="$OUT_DIR/installer-layer-report.txt"
 
@@ -153,7 +143,7 @@ add_mount "$MERGED/sys"
 mount --bind /etc/resolv.conf "$MERGED/etc/resolv.conf"
 add_mount "$MERGED/etc/resolv.conf"
 
-# chroot 内禁止服务自启动（snapd 等包的 postinst 会尝试启动服务）。
+# chroot 内禁止服务自启动（包 postinst 会尝试启动服务）。
 cat > "$MERGED/usr/sbin/policy-rc.d" <<'EOF'
 #!/bin/sh
 # 安装器层构建期间阻止 deb 维护脚本启动服务；安装结束前删除。
@@ -186,71 +176,27 @@ chroot "$MERGED" /bin/bash /tmp/chroot-install-installer-packages.sh
 rm -f "$MERGED/tmp/chroot-install-installer-packages.sh"
 rm -f "$MERGED/usr/sbin/policy-rc.d"
 
-if ! SNAPD_VERSION=$(chroot "$MERGED" dpkg-query -W -f='${Version}' snapd); then
-  die "snapd 未安装到安装器层"
-fi
-[[ -n $SNAPD_VERSION ]] || die "snapd 版本为空"
-log "snapd 已安装: $SNAPD_VERSION"
-
-# 暂存 Subiquity 相关 snap：只做离线携带，本轮不启动安装器、不做安装验证。
-install -d "$MERGED$SNAP_STAGE"
-SNAP_TABLE="$WORK_DIR/installer-snaps-table.txt"
-{
-  printf '%-14s %-10s %-12s %s\n' "snap" "revision" "bytes" "sha3-384"
-} > "$SNAP_TABLE"
-SNAP_COUNT=0
-while IFS=$'\t' read -r name id revision size sha3 url || [[ -n ${name:-} ]]; do
-  [[ -n ${name:-} ]] || continue
-  [[ $name == \#* ]] && continue
-  [[ -n ${id:-} && -n ${revision:-} && -n ${size:-} && -n ${sha3:-} && -n ${url:-} ]] \
-    || die "snap 清单字段不完整: $name"
-  target="$MERGED$SNAP_STAGE/${name}_${revision}.snap"
-  tmp="$WORK_DIR/${name}_${revision}.snap.part"
-  log "下载 snap: $name revision=$revision"
-  curl -fsSL --retry 3 --max-time 300 -o "$tmp" "$url" \
-    || die "snap 下载失败: $name ($url)"
-  actual_size=$(stat -c %s "$tmp")
-  if [[ $actual_size != "$size" ]]; then
-    rm -f "$tmp"
-    die "snap 大小不符: $name 期望 $size 实际 $actual_size"
+# 断言安装器所需命令真的存在（缺一个都会让安装中途失败）；失败即构建失败。
+for cmd in unsquashfs parted pvcreate vgcreate lvcreate mkfs.vfat mkfs.ext4 \
+  grub-install grub-mkconfig efibootmgr blkid wipefs lsblk modprobe; do
+  if ! chroot "$MERGED" /bin/sh -c "command -v $cmd >/dev/null 2>&1"; then
+    die "安装器层缺少必需命令: $cmd"
   fi
-  actual_sha3=$(openssl dgst -sha3-384 -r "$tmp" | awk '{ print $1 }')
-  if [[ $actual_sha3 != "$sha3" ]]; then
-    rm -f "$tmp"
-    die "snap 摘要不符: $name 期望 $sha3 实际 $actual_sha3"
-  fi
-  mv "$tmp" "$target"
-  printf '%-14s %-10s %-12s %s\n' "$name" "$revision" "$size" "$actual_sha3" >> "$SNAP_TABLE"
-  SNAP_COUNT=$((SNAP_COUNT + 1))
-done < <(grep -vE '^[[:space:]]*(#|$)' "$SNAPS_FILE")
+done
 
-(( SNAP_COUNT > 0 )) || die "未暂存任何 snap"
-
-# AUD-1：把安装器启动脚本与 systemd 单元装进 live 层并启用。
-# 这些只存在于 upperdir（live 层），不会进入目标系统。
-log "安装安装器启动脚本与 systemd 单元"
+# 把自研安装器脚本与 systemd 单元装进 live 层（只存在于 upperdir）。
+log "安装自研安装器脚本与 systemd 单元"
 install -d "$MERGED/usr/lib/xbits"
-install -m 0755 "$CONFIG_DIR/installer-bootstrap.sh" "$MERGED/usr/lib/xbits/installer-bootstrap.sh"
+install -m 0755 "$CONFIG_DIR/installer.sh" "$MERGED/usr/lib/xbits/installer.sh"
 install -d "$MERGED/etc/systemd/system"
-install -m 0644 "$CONFIG_DIR/xbits-installer-bootstrap.service" \
-  "$MERGED/etc/systemd/system/xbits-installer-bootstrap.service"
-install -m 0644 "$CONFIG_DIR/xbits-subiquity.service" \
-  "$MERGED/etc/systemd/system/xbits-subiquity.service"
-# snapd 为 daemon app subiquity-service 生成的单元默认跑 tty1；用 drop-in 改为 ttyS0。
-# snapd 单元在安装 snap 时生成，drop-in 预先放好即可生效。
-install -d "$MERGED/etc/systemd/system/snap.subiquity.subiquity-service.service.d"
-install -m 0644 "$CONFIG_DIR/snap.subiquity.subiquity-service.override.conf" \
-  "$MERGED/etc/systemd/system/snap.subiquity.subiquity-service.service.d/override.conf"
-# 在 live 层启用单元（multi-user.target.wants 是普通符号链接，可进 squashfs）。
+install -m 0644 "$CONFIG_DIR/xbits-installer.service" \
+  "$MERGED/etc/systemd/system/xbits-installer.service"
 install -d "$MERGED/etc/systemd/system/multi-user.target.wants"
-ln -sfn /etc/systemd/system/xbits-installer-bootstrap.service \
-  "$MERGED/etc/systemd/system/multi-user.target.wants/xbits-installer-bootstrap.service"
-ln -sfn /etc/systemd/system/xbits-subiquity.service \
-  "$MERGED/etc/systemd/system/multi-user.target.wants/xbits-subiquity.service"
+ln -sfn /etc/systemd/system/xbits-installer.service \
+  "$MERGED/etc/systemd/system/multi-user.target.wants/xbits-installer.service"
 
-# 让 getty@tty1 与 serial-getty@ttyS0 都不与安装器抢 tty。
-# 安装器经 subiquity-service 自带的 agetty 独占 ttyS0（CI 与串口控制台都走 ttyS0）。
-ln -sfn /dev/null "$MERGED/etc/systemd/system/getty@tty1.service"
+# 安装器独占 ttyS0；屏蔽串口 getty 避免抢控制台。
+# tty1 上的 getty 保留（安装器也可在 tty1 手动运行，见 README）。
 ln -sfn /dev/null "$MERGED/etc/systemd/system/serial-getty@ttyS0.service"
 
 cleanup
@@ -276,13 +222,11 @@ mksquashfs "$UPPER" "$LAYER_SQUASHFS" \
 LAYER_BYTES=$(stat -c %s "$LAYER_SQUASHFS")
 {
   printf 'layer: live/installer\n'
-  printf 'snapd_version: %s\n' "$SNAPD_VERSION"
-  printf 'staging_path: %s\n' "$SNAP_STAGE"
+  printf 'installer_mode: self-developed (route C)\n'
   printf 'installer_packages: %s\n' "${INSTALLER_PKGS[*]}"
   printf 'installer_layer_bytes: %s\n' "$LAYER_BYTES"
   printf 'installer_layer_mib: %s\n' "$(( LAYER_BYTES / 1048576 ))"
-  printf '\n%s\n' '--- staged snaps ---'
-  cat "$SNAP_TABLE"
+  printf 'installer_entry: /usr/lib/xbits/installer.sh (ttyS0 via xbits-installer.service)\n'
 } > "$REPORT"
 
 log "完成：$LAYER_SQUASHFS（$(( LAYER_BYTES / 1048576 )) MiB）"

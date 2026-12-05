@@ -37,16 +37,17 @@ iputils-ping                # 二层/三层连通性验证；责任人 dev-agent
 netbase                     # 协议与服务名表；责任人 dev-agent
 ethtool                     # 网卡驱动与特性查询（XDP 原生模式确认）；责任人 dev-agent
 
-# --- 引导与安装前提（AUD-2：装完必须能独立启动，且安装过程不得联网 apt） ---
-# curtin 在 UEFI 下需要这些包才能写引导项；缺失会退化为安装时联网下载而失败。
-grub-efi-amd64              # UEFI 引导加载器（curtin 装引导器必需）；责任人 dev-agent
-grub-efi-amd64-signed       # 签名版 GRUB（curtin 检测到可用即优先使用）；责任人 dev-agent
-shim-signed                 # UEFI 安全启动兼容层（curtin 检测到即安装）；责任人 dev-agent
-efibootmgr                  # 写 UEFI 启动项（curtin 必需）；责任人 dev-agent
-grub2-common                # grub-install/grub-mkconfig 公共组件；责任人 dev-agent
+# --- 引导与安装前提（FP-08 路线 C：装完必须能独立启动、能登录） ---
+# 目标层必须自带这些包：安装器在 chroot 内直接调用，不再联网 apt。
+grub-efi-amd64-bin          # UEFI GRUB 模块（grub-install --target=x86_64-efi）；责任人 dev-agent
+grub2-common                # grub-install 主程序；责任人 dev-agent
+grub-common                 # grub-mkconfig 与配置文件；责任人 dev-agent
+efibootmgr                  # UEFI 引导项管理（grub-install 依赖）；责任人 dev-agent
+lvm2                        # 根文件系统在 LVM 上，目标系统与 initramfs 都需要；责任人 dev-agent
+netplan.io                  # 静态 IP 配置落地（安装器写 /etc/netplan）；责任人 dev-agent
+openssh-server              # 唯一放行服务，首次登录验证依赖；责任人 TASK-13 加固
+sudo                        # 管理员账号提权；责任人 dev-agent
 
 # --- Phase 2 待引入（仅记录意图，本阶段不安装） ---
-# openssh-server            # FP-12：唯一放行服务，随 TASK-13 安全基线一并加固
-# netplan.io                # FP-12/FP-14：网络配置基线（DHCP/静态）
 # apparmor                  # FP-12：默认启用的 LSM，需确认不阻断 eBPF/XDP
 # auditd                    # FP-12：审计日志，登录与提权事件可查

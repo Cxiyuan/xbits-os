@@ -2,8 +2,8 @@
 #
 # 作用域（PM 裁定，design/feature-spec-os-base.md 0.3）：
 #   本清单只约束【安装后目标系统】（casper/filesystem.squashfs 承载的目标 rootfs）。
-#   live/安装器层（filesystem.installer.squashfs）为运行 Subiquity 允许携带 snapd
-#   与 snap 生态，属明确豁免；豁免不得外溢到目标系统。
+#   路线 C 安装器为自研脚本，live/安装器层同样不含 snapd/cloud-init；
+#   目标层必须独立满足本清单，不得以 live 层为借口放松。
 #
 # 为什么单独一份：构建期（目标 rootfs）与产物期（ISO 内目标 squashfs）必须用
 # 同一份清单校验，否则两处各写一套路径/包名必然漂移、漏检（AUD-5）。
@@ -17,7 +17,7 @@
 # 责任人：dev-agent。新增条目需说明理由；删除条目需评审。
 
 # --- snap 生态（底座目标系统不使用 snap，FP-01） ---
-pkg  snapd                     # snap 守护进程；live 层豁免，目标层禁止
+pkg  snapd                     # snap 守护进程；目标层禁止
 pkg  snap-confine              # snap 应用沙箱辅助二进制（部分版本独立成包）
 pkg  snapd-desktop-integration # 桌面集成组件，底座不使用
 path /snap                     # snap 挂载点（squashfs 挂载目录）

@@ -1,32 +1,25 @@
-# live/安装器层专用软件包清单（FP-08 / TASK-09，机器可读）
+# live/安装器层专用软件包清单（FP-08 / TASK-09 路线 C，机器可读）
 #
 # 分层口径（PM 裁定，见 design/feature-spec-os-base.md 0.3）：
 #   - 本清单只装进 live/安装环境层，不进入安装后目标系统。
-#   - 目标系统仍受 package-remove.txt 约束：snapd 等禁止存在。
-#   - 本清单与 base-packages.txt 不得有交集（check-config.sh 断言）。
+#   - 目标系统仍受 package-remove.txt / target-forbidden.txt 约束（目标层无 snapd）。
+#   - 与 base-packages.txt 允许少量合法重叠（安装器与目标系统都需要的基础工具）。
 #
 # 消费方：scripts/build-installer-layer.sh（以 overlayfs 只读挂载目标 rootfs，
 #         增量全部写入 installer layer 的 upperdir，目标 rootfs 不被修改）。
 # 责任人：dev-agent。新增条目需说明安装器运行必要性。
 
-# --- Subiquity 运行前提：snapd（26.04 起 Subiquity 仅有 snap 包） ---
-snapd
-
-# --- Subiquity 运行前提：cloud-init ---
-# 依据：subiquity/apt-deps.txt 首行为 cloud-init；server.py 启动时调用
-# cloud_init_status_wait() -> `cloud-init status --wait`，缺失会直接崩溃。
-# 仅进 live 层；目标层由 package-remove.txt 明确禁止 cloud-init。
-cloud-init
-
-# --- curtin 在 live 宿主机实际调用的工具（AUD-2：缺失会退化为联网安装） ---
-rsync                       # curtin extract：把 squashfs 内容 rsync 到目标盘
-parted                      # curtin block-meta：分区表操作
-dosfstools                  # 生成 ESP FAT 文件系统（UEFI 必需）
-squashfs-tools              # 解包/校验目标层 squashfs
-e2fsprogs                   # mkfs.ext4 等（curtin 格式化根分区）
-grub-efi-amd64-bin          # live 侧 grub-install 组件（写 ESP）
-grub2-common                # grub-install 依赖
-mtools                      # ESP FAT 内写文件
-efibootmgr                  # 写 UEFI 启动项
-kmod                        # 目标层内核模块处理
-lvm2                        # 提供 pvscan：Subiquity 块探测调用，缺失会写 crash 报告
+# --- 自研安装器运行时必需（live 层：分区 / 解包 / LVM / GRUB） ---
+parted                      # 创建 GPT、ESP 与 LVM 分区
+lvm2                        # pvcreate/vgcreate/lvcreate
+dosfstools                  # mkfs.vfat 生成 ESP
+e2fsprogs                   # mkfs.ext4 根文件系统
+squashfs-tools              # unsquashfs 解包目标系统镜像
+grub-efi-amd64-bin          # grub-install 需要的 EFI 模块（live 侧备份）
+grub2-common                # grub-install 主程序
+grub-common                 # grub-mkconfig
+efibootmgr                  # UEFI 引导项
+mtools                      # ESP FAT 内文件操作
+kmod                        # modprobe dm-mod 等
+util-linux                  # lsblk/blkid/wipefs/mountpoint
+procps                      # ps/free（诊断）

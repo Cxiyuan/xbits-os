@@ -136,12 +136,9 @@ xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/filesystem.squashfs "$TM
 xorriso -osirrox on -indev "$ISO_PATH" -extract "/casper/$ISO_LAYERFS_PATH" \
   "$TMP_DIR/installer-layer.squashfs" \
   || die "ISO 缺少 /casper/$ISO_LAYERFS_PATH（live/安装器层）"
-xorriso -osirrox on -indev "$ISO_PATH" -extract /autoinstall.yaml "$TMP_DIR/autoinstall.yaml"
-xorriso -osirrox on -indev "$ISO_PATH" -extract /casper/install-sources.yaml "$TMP_DIR/install-sources.yaml"
 xorriso -osirrox on -indev "$ISO_PATH" -extract /.disk/info "$TMP_DIR/disk-info"
 
-for artifact in vmlinuz initrd filesystem.squashfs installer-layer.squashfs \
-  autoinstall.yaml install-sources.yaml disk-info; do
+for artifact in vmlinuz initrd filesystem.squashfs installer-layer.squashfs disk-info; do
   [[ -s "$TMP_DIR/$artifact" ]] || die "ISO 缺少或内容为空: $artifact"
 done
 
@@ -190,39 +187,20 @@ printf '目标系统层: 无 snapd/禁用组件（共用 target-forbidden.txt）
 
 unsquashfs -ll "$TMP_DIR/installer-layer.squashfs" > "$TMP_DIR/installer.list" \
   || die "安装器层 squashfs 元数据不可读"
-unsquashfs -cat "$TMP_DIR/installer-layer.squashfs" var/lib/dpkg/status \
-  > "$TMP_DIR/installer-dpkg-status" || die "安装器层缺少 var/lib/dpkg/status"
-if ! grep -qx 'Package: snapd' "$TMP_DIR/installer-dpkg-status"; then
-  die "安装器层缺少 snapd，Subiquity 无法运行"
-fi
-SNAP_COUNT=$(awk '/\/var\/lib\/xbits-installer\/snaps\/[a-z0-9-]+_[0-9]+\.snap$/ { n++ } END { print n + 0 }' \
-  "$TMP_DIR/installer.list")
-if (( SNAP_COUNT < 3 )); then
-  die "安装器层暂存 snap 数量不足（$SNAP_COUNT），至少需要 core24/snapd/subiquity"
-fi
-if ! grep -qE '/usr/lib/snapd/snapd$' "$TMP_DIR/installer.list"; then
-  die "安装器层缺少 snapd 守护进程 /usr/lib/snapd/snapd"
-fi
-# AUD-1：安装器启动链必须随层交付，否则 live 环境不会真正启动 Subiquity。
-for unit in \
-  '/usr/lib/xbits/installer-bootstrap.sh' \
-  '/etc/systemd/system/xbits-installer-bootstrap.service' \
-  '/etc/systemd/system/xbits-subiquity.service' \
-  '/etc/systemd/system/multi-user.target.wants/xbits-installer-bootstrap.service' \
-  '/etc/systemd/system/multi-user.target.wants/xbits-subiquity.service'; do
-  if ! grep -qF "$unit" "$TMP_DIR/installer.list"; then
-    die "安装器层缺少启动链文件: $unit"
+# 路线 C：安装器启动链必须随层交付，否则 live 环境不会真正启动自研安装器。
+for artifact in \
+  '/usr/lib/xbits/installer.sh' \
+  '/etc/systemd/system/xbits-installer.service' \
+  '/etc/systemd/system/multi-user.target.wants/xbits-installer.service'; do
+  if ! grep -qF "$artifact" "$TMP_DIR/installer.list"; then
+    die "安装器层缺少启动链文件: $artifact"
   fi
 done
-printf '安装器层: snapd 存在，暂存 snap %s 个，启动单元齐全\n' "$SNAP_COUNT"
-
-if ! grep -q 'filesystem.squashfs' "$TMP_DIR/install-sources.yaml"; then
-  die "install-sources.yaml 未指向 filesystem.squashfs（目标系统层）"
+# 安装器层不得出现 overlay whiteout（字符设备），否则层内容不可信。
+if grep -qE '^c' "$TMP_DIR/installer.list"; then
+  die "安装器层存在字符设备（可能是 overlay whiteout），增量层不可信"
 fi
-if grep -q "$ISO_LAYERFS_PATH" "$TMP_DIR/install-sources.yaml"; then
-  die "install-sources.yaml 指向了安装器层，会把 snapd 装进目标系统"
-fi
-printf '安装源: install-sources.yaml 指向目标系统层（不含安装器层）\n'
+printf '安装器层: 自研安装器脚本与 systemd 单元齐全\n'
 
 log "对 ISO 内内核配置复验能力基线"
 # 本阶段只复验符号：模块文件存在性已在 rootfs 阶段（verify-kernel-capabilities.sh --root）

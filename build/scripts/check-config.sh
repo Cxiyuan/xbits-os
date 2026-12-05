@@ -377,7 +377,8 @@ check_kernel_modules() {
 check_file_endings() {
   local file last_byte bad=0
   # AUD-8：清单/配置末行缺换行会让 `while read` 在 EOF 丢弃最后一条（已实际踩过）。
-  for file in "$CONFIG_DIR"/*.txt "$CONFIG_DIR"/*.tsv "$CONFIG_DIR"/*.conf "$CONFIG_DIR"/*.yaml; do
+  for file in "$CONFIG_DIR"/*.txt "$CONFIG_DIR"/*.tsv "$CONFIG_DIR"/*.conf \
+    "$CONFIG_DIR"/*.yaml "$CONFIG_DIR"/*.sh "$CONFIG_DIR"/*.service; do
     [[ -f $file ]] || continue
     [[ -s $file ]] || { fail "文件为空: $file"; continue; }
     last_byte=$(tail -c 1 "$file" | od -An -c | tr -d ' \n')
@@ -390,12 +391,11 @@ check_file_endings() {
 }
 
 check_installer_layer() {
-  local snap_list="$CONFIG_DIR/installer-snaps.txt"
   local pkg_list="$CONFIG_DIR/installer-packages.txt"
-  local autoinstall="$CONFIG_DIR/autoinstall.yaml"
-  local layerfs cmdline base_pkgs=() inst_pkgs=() pkg overlap
-  local line line_no=0 field_count name id revision size sha3 url extra
-  local -A snap_names=()
+  local installer="$CONFIG_DIR/installer.sh"
+  local unit="$CONFIG_DIR/xbits-installer.service"
+  local forbidden="$CONFIG_DIR/target-forbidden.txt"
+  local layerfs cmdline base_pkgs=() inst_pkgs=() pkg item overlap present
 
   # --- profile：分层引导参数必须与层文件名一致 ---
   layerfs=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH) || return 0
@@ -410,39 +410,51 @@ check_installer_layer() {
   if [[ $cmdline != *"layerfs-path=$layerfs"* ]]; then
     fail "installer-layer: ISO_KERNEL_CMDLINE 未包含 layerfs-path=$layerfs"
   fi
+  # 路线 C 已弃用 Subiquity/cloud-init，命令行不得再要求 autoinstall。
+  if [[ $cmdline == *autoinstall* ]]; then
+    fail "installer-layer: ISO_KERNEL_CMDLINE 仍包含 autoinstall（路线 C 已弃用）"
+  fi
 
   # --- 安装器 deb 包清单 ---
   validate_tokens "$pkg_list" "installer-packages"
   mapfile -t inst_pkgs < <(list_tokens "$pkg_list")
   mapfile -t base_pkgs < <(list_tokens "$CONFIG_DIR/base-packages.txt")
-  # 层间允许少量合法重叠（如 efibootmgr/grub2-common 两层都要用），但真正的红线是：
-  # snap 生态只能出现在 live 层，绝不能进目标层清单。
-  overlap=$(comm -12 <(printf '%s\n' "${inst_pkgs[@]}" | sort -u) <(printf '%s\n' "${base_pkgs[@]}" | sort -u))
-  if [[ -n $overlap ]]; then
-    while IFS= read -r pkg; do
-      [[ -z $pkg ]] && continue
-      case $pkg in
-        snapd|snap-confine|snapd-desktop-integration)
-          fail "snap 生态包 '$pkg' 出现在 base-packages（目标层），违反 FP-01"
-          ;;
-      esac
-    done <<< "$overlap"
-    info "installer/base 交集: $(printf '%s' "$overlap" | tr '\n' ' ')（允许，snap 生态除外）"
-  fi
-  local has_snapd=0
-  for pkg in "${inst_pkgs[@]}"; do
-    if [[ $pkg == "snapd" ]]; then
-      has_snapd=1
+
+  # live 环境必须能完成分区/解包/LVM/GRUB，缺任一项安装必然中断。
+  for pkg in parted lvm2 dosfstools e2fsprogs squashfs-tools \
+    grub-efi-amd64-bin grub2-common efibootmgr kmod; do
+    present=0
+    for item in "${inst_pkgs[@]}"; do
+      if [[ $item == "$pkg" ]]; then
+        present=1
+        break
+      fi
+    done
+    if (( present == 0 )); then
+      fail "installer-packages 缺少安装器必需项: $pkg"
     fi
   done
-  if (( has_snapd == 0 )); then
-    fail "installer-packages 缺少 snapd（Subiquity 26.04 依赖 snapd 运行）"
-  fi
-  # 目标层不得出现 snap 生态包（无论是否在 package-remove 中）。
-  for pkg in "${base_pkgs[@]}"; do
+
+  # 安装后系统必须能引导并接入（LVM 根、UEFI GRUB、静态网络、SSH、sudo）。
+  for pkg in grub-efi-amd64-bin grub2-common grub-common efibootmgr \
+    lvm2 netplan.io openssh-server sudo initramfs-tools; do
+    present=0
+    for item in "${base_pkgs[@]}"; do
+      if [[ $item == "$pkg" ]]; then
+        present=1
+        break
+      fi
+    done
+    if (( present == 0 )); then
+      fail "base-packages 缺少安装后系统必需项: $pkg"
+    fi
+  done
+
+  # 路线 C 不再依赖 snap：两层都不得出现 snap 生态包。
+  for pkg in "${inst_pkgs[@]}" "${base_pkgs[@]}"; do
     case $pkg in
       snapd|snap-confine|snapd-desktop-integration)
-        fail "base-packages 含 snap 生态包 '$pkg'，违反 FP-01（目标层禁止 snap）"
+        fail "snap 生态包 '$pkg' 出现在安装层/目标层清单（路线 C 已弃用 snap）"
         ;;
     esac
   done
@@ -450,110 +462,56 @@ check_installer_layer() {
   if ! grep -qx 'snapd' <(list_tokens "$CONFIG_DIR/package-remove.txt"); then
     fail "package-remove 缺少 snapd：目标系统必须禁止 snapd（FP-01）"
   fi
-
-  # --- snap 清单：6 个 TAB 字段、固定修订、摘要校验 ---
-  if [[ ! -f $snap_list ]]; then
-    fail "installer-snaps: 文件不存在 $snap_list"
-    return 0
+  overlap=$(comm -12 <(printf '%s\n' "${inst_pkgs[@]}" | sort -u) <(printf '%s\n' "${base_pkgs[@]}" | sort -u))
+  if [[ -n $overlap ]]; then
+    info "installer/base 交集: $(printf '%s' "$overlap" | tr '\n' ' ')（允许，snap 生态除外）"
   fi
-  while IFS= read -r line || [[ -n $line ]]; do
-    line_no=$((line_no + 1))
-    [[ -z $line || ${line:0:1} == "#" ]] && continue
-    field_count=$(awk -F'\t' '{ print NF }' <<< "$line")
-    if [[ $field_count -ne 6 ]]; then
-      fail "installer-snaps:$line_no 列数为 $field_count，应为 6（TAB 分隔：name id revision size sha3-384 url）"
-      continue
-    fi
-    IFS=$'\t' read -r name id revision size sha3 url extra <<< "$line"
-    if [[ -n ${extra:-} ]]; then
-      fail "installer-snaps:$line_no 存在多余字段"
-      continue
-    fi
-    if [[ -z $name || -z $id || -z $revision || -z $size || -z $sha3 || -z $url ]]; then
-      fail "installer-snaps:$line_no 字段为空（name/id/revision/size/sha3-384/url 均必填）"
-      continue
-    fi
-    if [[ ! $name =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-      fail "installer-snaps:$line_no 非法 snap 名 '$name'"
-    fi
-    if [[ ! $id =~ ^[A-Za-z0-9]{32}$ ]]; then
-      fail "installer-snaps:$line_no 非法 snap-id '$id'"
-    fi
-    if [[ ! $revision =~ ^[0-9]+$ ]]; then
-      fail "installer-snaps:$line_no 非法修订号 '$revision'（必须钉死）"
-    fi
-    if [[ ! $size =~ ^[0-9]+$ ]]; then
-      fail "installer-snaps:$line_no 非法大小 '$size'"
-    elif (( 10#$size <= 0 )); then
-      fail "installer-snaps:$line_no 大小必须大于 0（当前 '$size'）"
-    fi
-    if [[ ! $sha3 =~ ^[0-9a-f]{96}$ ]]; then
-      fail "installer-snaps:$line_no 非法 sha3-384 摘要（应为 96 位小写十六进制）"
-    fi
-    if [[ $url != https://api.snapcraft.io/api/v1/snaps/download/*.snap ]]; then
-      fail "installer-snaps:$line_no 非法下载地址 '$url'"
-    fi
-    if [[ -n ${snap_names[$name]:-} ]]; then
-      fail "installer-snaps:$line_no 重复 snap 名 '$name'"
-    fi
-    snap_names[$name]=1
-  done < "$snap_list"
 
-  for name in core24 snapd subiquity; do
-    if [[ -z ${snap_names[$name]:-} ]]; then
-      fail "installer-snaps 缺少必需组件: $name"
-    fi
-  done
-  info "installer-snaps: ${#snap_names[@]} 个组件（core24/snapd/subiquity 齐全）"
-
-  # --- autoinstall：版本、交互式账号、禁止固化口令 ---
-  if [[ ! -f $autoinstall ]]; then
-    fail "autoinstall: 文件不存在 $autoinstall"
-  else
-    if ! grep -qE '^[[:space:]]*version:[[:space:]]*1[[:space:]]*$' "$autoinstall"; then
-      fail "autoinstall: 缺少 version: 1"
-    fi
-    if ! grep -qE '^[[:space:]]*-[[:space:]]*identity[[:space:]]*$' "$autoinstall"; then
-      fail "autoinstall: 必须用 interactive-sections 让操作员设置管理账号（禁止预置账号）"
-    fi
-    if grep -qE '^[[:space:]]*password:' "$autoinstall"; then
-      fail "autoinstall: 检测到 password 字段，禁止在镜像中固化口令（FP-12）"
-    fi
-  fi
-  info "autoinstall: version 1，identity 交互式，无固化口令"
-
-  # --- 安装器启动链（AUD-1）：脚本 + systemd 单元必须存在且被层构建脚本引用 ---
-  local bootstrap="$CONFIG_DIR/installer-bootstrap.sh"
-  local unit_boot="$CONFIG_DIR/xbits-installer-bootstrap.service"
-  local unit_sub="$CONFIG_DIR/xbits-subiquity.service"
-  local dropin="$CONFIG_DIR/snap.subiquity.subiquity-service.override.conf"
-  for f in "$bootstrap" "$unit_boot" "$unit_sub" "$dropin"; do
+  # --- 自研安装器启动链（路线 C）：脚本 + systemd 单元 ---
+  for f in "$installer" "$unit"; do
     if [[ ! -f $f ]]; then
       fail "安装器启动链缺少文件: $f"
     fi
   done
-  if [[ -f $bootstrap ]] && [[ $(head -n 1 "$bootstrap") != "#!/bin/bash" ]]; then
-    # 启动脚本在 live 环境由 systemd 直接执行，用 /bin/bash shebang（不依赖 /usr/bin/env 布局）。
-    fail "installer-bootstrap.sh 首行必须为 #!/bin/bash（当前 '$(head -n 1 "$bootstrap")'）"
+  if [[ -f $installer ]]; then
+    if [[ $(head -n 1 "$installer") != "#!/bin/bash" ]]; then
+      fail "installer.sh 首行必须为 #!/bin/bash（systemd 直接执行，不依赖 env 布局）"
+    fi
+    if ! grep -q '^CONF_LABEL="XBITSINSTALL"$' "$installer"; then
+      fail "installer.sh 的配置盘卷标必须为 XBITSINSTALL"
+    fi
+    if ! grep -q '^SOURCE_SQUASHFS=/cdrom/casper/filesystem.squashfs$' "$installer"; then
+      fail "installer.sh 必须从 /cdrom/casper/filesystem.squashfs 离线解包目标系统"
+    fi
+    if ! grep -q '^set -Eeuo pipefail$' "$installer"; then
+      fail "installer.sh 必须启用 set -Eeuo pipefail（失败必须显式中止）"
+    fi
+    if ! grep -q 'unsquashfs -f -d "\$TARGET" "\$SOURCE_SQUASHFS"' "$installer"; then
+      fail "installer.sh 必须用 unsquashfs 解包目标系统（离线安装）"
+    fi
   fi
-  if [[ -f $unit_boot ]] && ! grep -q 'ExecStart=/usr/lib/xbits/installer-bootstrap.sh' "$unit_boot"; then
-    fail "xbits-installer-bootstrap.service 未指向 /usr/lib/xbits/installer-bootstrap.sh"
+  if [[ -f $unit ]]; then
+    for needle in 'ExecStart=/usr/lib/xbits/installer.sh' \
+      'StandardInput=tty' 'TTYPath=/dev/ttyS0' 'WantedBy=multi-user.target'; do
+      if ! grep -qF "$needle" "$unit"; then
+        fail "xbits-installer.service 缺少 '$needle'"
+      fi
+    done
   fi
-  if [[ -f $unit_sub ]] && ! grep -qE 'systemctl[^#]*start snap\.subiquity\.subiquity-service\.service' "$unit_sub"; then
-    fail "xbits-subiquity.service 未启动 snapd 单元 snap.subiquity.subiquity-service.service"
+  # 配置盘卷标必须在安装器与 CI 安装登录脚本间一致。
+  if [[ -f "$SCRIPT_DIR/qemu-install-login.sh" ]] \
+    && ! grep -q 'XBITSINSTALL' "$SCRIPT_DIR/qemu-install-login.sh"; then
+    fail "qemu-install-login.sh 未使用 XBITSINSTALL 配置盘（与 installer.sh 不一致）"
   fi
-  if [[ -f $dropin ]] && ! grep -qE '^ExecStart=/usr/bin/snap run subiquity\.subiquity-service ttyS0$' "$dropin"; then
-    fail "drop-in 未把 subiquity-service 经 snap run 指向 ttyS0"
-  fi
-  info "安装器启动链: bootstrap 脚本 + daemon 单元 drop-in 齐全"
+  info "安装器: installer.sh + xbits-installer.service（ttyS0，卷标 XBITSINSTALL）"
 
   # --- 目标层禁用清单（AUD-5）：与产物期共用，必须覆盖 snap 生态 ---
-  local forbidden="$CONFIG_DIR/target-forbidden.txt"
   if [[ ! -f $forbidden ]]; then
     fail "target-forbidden: 文件不存在 $forbidden"
   else
     local kind value extra fcount=0
     local has_snapd_pkg=0
+    local line
     while IFS= read -r line || [[ -n $line ]]; do
       # 与其他清单一致：行内 `#` 之后为人读注释，解析前剥离。
       line=${line%%#*}
@@ -609,9 +567,11 @@ check_scripts() {
     fi
   done
 
-  # 扫描范围：scripts 目录下的全部 shell 脚本 + CI 工作流（工作流 run 块同样是绕过入口）。
-  # 排除本检查器自身：它必须包含这些模式字符串才能扫描它们。
-  for scan_file in "$SCRIPT_DIR"/*.sh "$REPO_DIR"/.github/workflows/*.yml "$REPO_DIR"/.github/workflows/*.yaml; do
+  # 扫描范围：scripts 目录 + config 目录下的安装器脚本 + CI 工作流
+  # （工作流 run 块同样是绕过入口）。排除本检查器自身：它必须包含这些模式字符串
+  # 才能扫描它们。
+  for scan_file in "$SCRIPT_DIR"/*.sh "$CONFIG_DIR"/*.sh \
+    "$REPO_DIR"/.github/workflows/*.yml "$REPO_DIR"/.github/workflows/*.yaml; do
     if [[ ! -f $scan_file || $scan_file == "$SCRIPT_DIR/check-config.sh" ]]; then
       continue
     fi
