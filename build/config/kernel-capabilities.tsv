@@ -54,6 +54,25 @@ backend	CONFIG_VETH	m	veth	后端命名空间二层对接	dev-agent
 backend	CONFIG_BRIDGE	m	bridge	后端接入桥	dev-agent
 backend	CONFIG_IP_MULTIPLE_TABLES	y	-	策略路由（多命名空间互访）	dev-agent
 backend	CONFIG_INET	y	-	后端三层可达	dev-agent
+backend	CONFIG_BRIDGE_NETFILTER	m	br_netfilter	Docker bridge 网络 + 桥接 netfilter（业务需要，保留）	dev-agent
+backend	CONFIG_NF_TABLES	m	nf_tables	nftables 后端（Docker 网络）	dev-agent
+backend	CONFIG_NF_CONNTRACK	m	nf_conntrack	连接跟踪（Docker NAT/端口映射）	dev-agent
+backend	CONFIG_NF_NAT	m	nf_nat	NAT 核心（Docker 出站/端口映射）	dev-agent
+backend	CONFIG_IP_NF_IPTABLES	m	ip_tables	iptables 过滤框架（Docker 兼容后端）	dev-agent
+backend	CONFIG_IP_NF_FILTER	m	iptable_filter	iptables filter 表（Docker）	dev-agent
+backend	CONFIG_IP_NF_NAT	m	iptable_nat	iptables NAT 表（Docker）	dev-agent
+backend	CONFIG_NFT_COMPAT	m	nft_compat	nftables 兼容 xtables（iptables-nft）	dev-agent
+backend	CONFIG_NETFILTER_XT_MATCH_ADDRTYPE	m	xt_addrtype	Docker 网络地址类型匹配	dev-agent
+backend	CONFIG_NETFILTER_XT_MARK	m	xt_mark	Docker 数据包 mark 匹配	dev-agent
+backend	CONFIG_NETFILTER_XT_MATCH_MULTIPORT	m	xt_multiport	Docker 端口多路匹配	dev-agent
+security	CONFIG_MEMCG	y	-	memory cgroup（Docker 资源统计/限制）	dev-agent
+security	CONFIG_CGROUP_PIDS	y	-	pids cgroup（Docker 进程数限制）	dev-agent
+security	CONFIG_BLK_CGROUP	y	-	blkio cgroup（Docker 存储限速）	dev-agent
+security	CONFIG_SECCOMP	y	-	seccomp 框架（containerd/docker 默认）	dev-agent
+security	CONFIG_SECCOMP_FILTER	y	-	seccomp 过滤器（容器运行时）	dev-agent
+netns	CONFIG_PID_NS	y	-	PID 命名空间（容器隔离）	dev-agent
+netns	CONFIG_IPC_NS	y	-	IPC 命名空间（容器隔离）	dev-agent
+netns	CONFIG_UTS_NS	y	-	UTS 命名空间（容器主机名隔离）	dev-agent
 security	CONFIG_SECURITY	y	-	LSM 框架	dev-agent
 security	CONFIG_SECURITY_APPARMOR	y	-	AppArmor，且不得阻断 eBPF/XDP	dev-agent
 security	CONFIG_MODULES	y	-	内核模块加载	dev-agent

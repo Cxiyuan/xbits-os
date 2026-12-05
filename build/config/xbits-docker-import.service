@@ -1,0 +1,21 @@
+[Unit]
+# Xbits 首次启动导入 Docker 镜像：只 load，不启动 compose。
+Description=Xbits first-boot Docker image import (load only)
+Requires=docker.service
+After=docker.service
+# 不额外拉 network-online.target：静态网络下 wait-online 可能误报失败；
+# 脚本内部用 docker info 轮询等待 dockerd 就绪。
+# 仅在 bundle 的 compose 存在且尚未成功导入时运行（成功标记防重复）。
+ConditionPathExists=/var/lib/xbits/docker-bundle/docker-compose.yaml
+ConditionPathExists=!/var/lib/xbits/docker-import.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/xbits/docker-import.sh
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=900
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

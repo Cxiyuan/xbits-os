@@ -56,6 +56,14 @@ keep iptable_filter  # 兼容 iptables 过滤表
 keep iptable_nat     # 兼容 iptables NAT 表
 keep xt_conntrack    # 兼容 xtables 连接跟踪匹配
 
+# --- Docker 运行时（业务需要优先：不因裁剪牺牲容器网络/存储能力） ---
+keep br_netfilter    # Docker bridge 网络 + iptables/nftables 桥接过滤
+keep nft_compat      # nftables 兼容 xtables 匹配/目标（iptables-nft）
+keep ip_tables       # iptables 过滤框架（Docker 兼容后端）
+keep xt_addrtype     # Docker 网络规则匹配地址类型
+keep xt_mark         # Docker 数据包 mark 匹配
+keep xt_multiport    # Docker 端口多路匹配
+
 # --- 本期裁除（遗留协议，服务器底座不使用；均非能力基线模块） ---
 # 每组按依赖闭包整体裁除，避免保留项引用已删除的依赖模块。
 # 注意：ppp_generic 在 Ubuntu 26.04 generic 内核（7.0.0-44-generic）中内建（=y），
