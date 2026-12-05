@@ -324,6 +324,13 @@ network:
         addresses: [$dns_yaml]
 EOF
   chmod 0600 "$TARGET/etc/netplan/00-xbits-static.yaml"
+  # 回读已写入的文件内容并记录到串口日志：普通用户无权读取 0600 的 netplan 文件，
+  # CI 通过安装器（root）的回读证据断言实际写入内容。
+  local line
+  log "netplan 写回校验："
+  while IFS= read -r line; do
+    log "netplan| $line"
+  done < "$TARGET/etc/netplan/00-xbits-static.yaml"
   # 目标系统不应残留 live 环境的临时配置。
   rm -f "$TARGET/etc/netplan/01-netcfg.yaml" "$TARGET/etc/netplan/50-cloud-init.yaml"
 
@@ -459,6 +466,20 @@ setup_lvm_initramfs() {
   kver=$(find "$TARGET/boot" -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sed 's/^vmlinuz-//' | sort -V | tail -1)
   [[ -n $kver ]] || fail "目标系统缺少内核镜像"
   [[ -s "$TARGET/boot/initrd.img-$kver" ]] || fail "目标系统缺少 initramfs: initrd.img-$kver"
+
+  # AUD-4：LVM 根启动前提 = dm-mod 在 initramfs 中，或内核内建。
+  # 安装器（root）在生成后直接核验并写入串口日志，供 CI 断言。
+  local lsinit="" initrd_dm="no" builtin_dm="no"
+  lsinit=$(command -v lsinitramfs) || fail "缺少 lsinitramfs（initramfs-tools 配置错误）"
+  if "$lsinit" "$TARGET/boot/initrd.img-$kver" | grep -q 'dm-mod'; then
+    initrd_dm="yes"
+  fi
+  if grep -qE '^CONFIG_BLK_DEV_DM=y$' "$TARGET/boot/config-$kver" 2>/dev/null; then
+    builtin_dm="yes"
+  fi
+  [[ $initrd_dm == "yes" || $builtin_dm == "yes" ]] \
+    || fail "LVM 根启动前提不满足（initramfs 无 dm-mod 且内核未内建）"
+  log "dm-mod 可用性: initramfs=$initrd_dm config_builtin=$builtin_dm"
 }
 
 grub_default_set() {

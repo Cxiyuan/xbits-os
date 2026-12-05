@@ -423,7 +423,11 @@ sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
     done
     ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub 2>/dev/null || echo NO_FINGERPRINT
     echo "=== initramfs dm-mod ==="
-    /usr/sbin/lsinitramfs "/boot/initrd.img-$(uname -r)" 2>/dev/null | grep -m1 "dm-mod" || echo NO_DM_MOD
+    if command -v lsinitramfs >/dev/null 2>&1; then
+      lsinitramfs "/boot/initrd.img-$(uname -r)" 2>&1 | grep -m1 "dm-mod" || echo NO_DM_MOD
+    else
+      echo NO_LSINITRAMFS
+    fi
     echo "=== grub root ==="
     grep -m1 -E "^[[:space:]]*linux[[:space:]]" /boot/grub/grub.cfg || echo NO_GRUB_LINUX
     echo "=== kernel cmdline ==="
@@ -432,7 +436,6 @@ sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
     stat -c "%a %U %n %s" /boot/vmlinuz-* /boot/initrd.img-* /boot/grub/grub.cfg
     echo "=== netplan ==="
     test -f /etc/netplan/00-xbits-static.yaml && echo NETPLAN_PRESENT
-    cat /etc/netplan/00-xbits-static.yaml
     echo "=== networkd ==="
     systemctl is-enabled systemd-networkd
     systemctl is-active systemd-networkd
@@ -466,14 +469,9 @@ ESP_LINE=$(awk '/=== boot efi fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head
 IP_LINE=$(awk '/=== ip addr ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || IP_LINE=""
 ROUTE_LINE=$(awk '/=== routes ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || ROUTE_LINE=""
 HOSTKEY_LINES=$(awk '/=== host keys ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || HOSTKEY_LINES=""
-DM_MOD="no"
-if grep -q 'dm-mod' <<< "$(awk '/=== initramfs dm-mod ===/{f=1;next} /===/{f=0} f' "$EVIDENCE")"; then
-  DM_MOD="yes"
-fi
 GRUB_LINE=$(awk '/=== grub root ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || GRUB_LINE=""
 CMDLINE=$(awk '/=== kernel cmdline ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || CMDLINE=""
 BOOT_LINES=$(awk '/=== boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || BOOT_LINES=""
-NETPLAN_YAML=$(awk '/=== netplan ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || NETPLAN_YAML=""
 RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n' ' ') \
   || RESOLV_LINE=""
 DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DNS_LINE=""
@@ -482,6 +480,19 @@ DISK_LINES=$(awk '/=== disk ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DISK_LI
 NETPLAN="no"
 if grep -q 'NETPLAN_PRESENT' "$EVIDENCE"; then
   NETPLAN="yes"
+fi
+# netplan 文件为 0600 root，普通用户不可读；内容由安装器 root 回读到串口日志。
+NETPLAN_LOG="no"
+if grep -qE 'netplan\| *addresses: \[10\.0\.2\.16/24\]' "$INSTALL_LOG" \
+  && grep -qE 'netplan\| *via: 10\.0\.2\.2' "$INSTALL_LOG" \
+  && grep -qE 'netplan\| *addresses: \[10\.0\.2\.3\]' "$INSTALL_LOG" \
+  && grep -qE 'netplan\| *macaddress: "' "$INSTALL_LOG"; then
+  NETPLAN_LOG="yes"
+fi
+# dm-mod：安装器在生成 initramfs 后核验（initramfs 内含或内核内建）并写串口日志。
+DM_MOD="no"
+if grep -qE 'dm-mod 可用性: initramfs=yes|dm-mod 可用性: .*config_builtin=yes' "$INSTALL_LOG"; then
+  DM_MOD="yes"
 fi
 NETWORKD="unknown"
 NETWORKD_LINE=$(awk '/=== networkd ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n' ' ') \
@@ -512,6 +523,7 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
   printf 'default_route: %s\n' "${DEFAULT_ROUTE:-none}"
   printf 'initramfs_dm_mod: %s\n' "$DM_MOD"
   printf 'netplan: %s\n' "$NETPLAN"
+  printf 'netplan_content_from_install_log: %s\n' "$NETPLAN_LOG"
   printf 'networkd: %s\n' "$NETWORKD"
   printf 'resolv_conf: %s\n' "${RESOLV_LINE:-unknown}"
   printf 'dns_resolve: %s\n' "$(printf '%s' "$DNS_LINE" | tr '\n' ';')"
@@ -550,23 +562,14 @@ fi
 if ! printf '%s' "$ROUTE_LINE" | grep -qE "^default via ${STATIC_GW}([[:space:]]|$)"; then
   die "默认路由未指向 $STATIC_GW: $ROUTE_LINE"
 fi
-if ! printf '%s' "$NETPLAN_YAML" | grep -q "$STATIC_IP"; then
-  die "netplan 未包含静态地址 $STATIC_IP"
-fi
-if ! printf '%s' "$NETPLAN_YAML" | grep -q "via: $STATIC_GW"; then
-  die "netplan 未包含默认网关 $STATIC_GW"
-fi
-if ! printf '%s' "$NETPLAN_YAML" | grep -q "$STATIC_DNS"; then
-  die "netplan 未包含 DNS $STATIC_DNS"
-fi
-if ! printf '%s' "$NETPLAN_YAML" | grep -q 'macaddress:'; then
-  die "netplan 未按 MAC 匹配网卡"
+if [[ $NETPLAN_LOG != "yes" ]]; then
+  die "安装器回读的 netplan 内容未包含 10.0.2.16/24、via 10.0.2.2、DNS 10.0.2.3 或 MAC 匹配"
 fi
 if [[ $DNS_LINE == *DNS_RESOLVE_FAIL* ]] || ! printf '%s' "$DNS_LINE" | grep -q 'example\.com'; then
   die "DNS 解析失败（resolv.conf/networkd 未生效）: ${DNS_LINE:-none}"
 fi
 if [[ $DM_MOD != "yes" ]]; then
-  die "initramfs 未包含 dm-mod，LVM 根无法启动"
+  die "安装器未确认 dm-mod 可用（initramfs 内含或内核内建），LVM 根启动前提不满足"
 fi
 if [[ $NETPLAN != "yes" ]]; then
   die "目标系统缺少安装器写入的静态 netplan 配置"
