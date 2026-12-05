@@ -133,11 +133,14 @@ mapfile -t DEP_DEBS < <(find "$ROOT_DIR$CHROOT_DL_CACHE" -maxdepth 1 -type f -na
 log "下载缺失依赖：${#DEP_DEBS[@]} 个"
 
 declare -A URL_OF=()
-URL_LIST=$(grep -oE "'https?://[^']+'" "$DOWNLOAD_LOG" | tr -d "'") || URL_LIST=""
-while IFS= read -r url; do
-  [[ -n $url ]] || continue
-  URL_OF[$(basename "$url")]=$url
-done <<< "$URL_LIST"
+# --print-uris 行格式：'URL' 文件名 大小 校验；按“文件名”列建映射（epoch 包的
+# 文件名带 %3a，而 URL 里的文件名不含 epoch，不能用 URL basename）。
+URIS_FILE="$OUT_DIR/preinstall-deps-uris.txt"
+sed -n "s/^'\([^']*\)' \([^ ]*\) .*/\1 \2/p" "$DOWNLOAD_LOG" > "$URIS_FILE"
+while IFS= read -r url fname; do
+  [[ -n $fname ]] || continue
+  URL_OF[$fname]=$url
+done < "$URIS_FILE"
 
 for deb in "${DEP_DEBS[@]}"; do
   cp -- "$deb" "$DEPS_DIR/"
