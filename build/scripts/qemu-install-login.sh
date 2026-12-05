@@ -3,19 +3,19 @@
 #
 # 流程：
 #   1) 生成配置盘：卷标 XBITSINSTALL，内含 install.conf（磁盘/主机名/账号/静态网络）。
-#      CI 无人值守，安装器按卷标找到该盘并直接读取配置，跳过行式问答。
-#      配置盘只存在于临时 VM，口令不写入仓库，也不进 ISO。
-#   2) 启动 ISO 安装到 virtio 磁盘；等串口出现「安装完成」或 [installer] ERROR。
-#   3) 从安装后的磁盘引导（UEFI），通过 QEMU user-net hostfwd 登录 SSH，
-#      校验：无失败服务、仅监听 22、无 snapd、根为 LVM ext4、ESP 与 GRUB 产物齐全、
-#      静态 IP 生效、initramfs 含 dm-mod。
+#   2) 启动 ISO 安装到 virtio 磁盘；等安装器串口标记完成或显式报错。
+#   3) 从安装后磁盘 UEFI 引导，先做串口控制台登录（双向串口 + python3 交互），
+#      再做 SSH 首次登录（StrictHostKeyChecking=accept-new，记录指纹）。
+#   4) 通过 SSH 采集并断言：LVM ext4 根、ESP 512MiB/GPT、仅 TCP 22 且无 UDP、
+#      无 snapd/cloud-init、静态 IP/默认路由/DNS、host key 唯一性与权限、
+#      grub root、initramfs 含 dm-mod 等。
 #
-# 环境事实：托管 runner 无 KVM，用 -accel tcg；TCG 下安装很慢，超时按环境限制记录，
-#           不伪造通过，失败报告附带串口尾部证据。
+# 环境事实：托管 runner 有 /dev/kvm 时用 KVM，否则降级 TCG；失败必须附串口尾部证据，
+#           不伪造通过。
 #
 # 用法：qemu-install-login.sh --iso FILE --out-dir DIR [--timeout SEC]
 # 产物：install-config.img、install-serial.log、login-serial.log、
-#       login-evidence.txt、qemu-install-login.txt
+#       login-evidence.txt、known_hosts、qemu-install-login.txt
 # 失败即非零退出。本地禁止运行。
 set -Eeuo pipefail
 
@@ -28,6 +28,11 @@ CONF_LABEL="XBITSINSTALL"
 # 固定网卡 MAC：安装阶段与安装后引导阶段必须一致，安装器按 MAC 写 netplan；
 # 不固定时 QEMU 每次进程启动随机生成 MAC，安装后系统将匹配不到网卡。
 NIC_MAC="52:54:00:12:34:56"
+# 静态地址故意不用 QEMU 用户网络 DHCP 默认的 10.0.2.15，以证明配置来自 netplan。
+STATIC_IP="10.0.2.16/24"
+STATIC_GW="10.0.2.2"
+STATIC_DNS="10.0.2.3"
+CONSOLE_TIMEOUT=900
 
 log() {
   printf '[qemu-install] %s\n' "$*" >&2
@@ -72,8 +77,9 @@ done
 [[ -f $ISO_PATH ]] || die "ISO 不存在: $ISO_PATH"
 [[ $TIMEOUT =~ ^[0-9]+$ ]] || die "非法超时: $TIMEOUT"
 mkdir -p "$OUT_DIR"
+OUT_DIR=$(cd -- "$OUT_DIR" && pwd)
 
-for cmd in qemu-system-x86_64 qemu-img sshpass openssl mkfs.ext4; do
+for cmd in qemu-system-x86_64 qemu-img sshpass openssl mkfs.ext4 python3 ssh-keygen; do
   command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
 done
 
@@ -101,9 +107,11 @@ DISK="$OUT_DIR/install-disk.img"
 CFG_IMG="$OUT_DIR/install-config.img"
 INSTALL_LOG="$OUT_DIR/install-serial.log"
 LOGIN_LOG="$OUT_DIR/login-serial.log"
+LOGIN_SOCK="$OUT_DIR/login.sock"
 REPORT="$OUT_DIR/qemu-install-login.txt"
 EVIDENCE="$OUT_DIR/login-evidence.txt"
-rm -f "$DISK" "$CFG_IMG" "$INSTALL_LOG" "$LOGIN_LOG" "$REPORT" "$EVIDENCE"
+KNOWN_HOSTS="$OUT_DIR/known_hosts"
+rm -f "$DISK" "$CFG_IMG" "$INSTALL_LOG" "$LOGIN_LOG" "$LOGIN_SOCK" "$REPORT" "$EVIDENCE" "$KNOWN_HOSTS"
 
 qemu-img create -f qcow2 "$DISK" 20G >/dev/null
 
@@ -123,9 +131,9 @@ disk=/dev/vda
 hostname=xbits-ci
 username=xbits
 password=$PW_PLAIN
-ip=10.0.2.15/24
-gateway=10.0.2.2
-dns=10.0.2.3
+ip=$STATIC_IP
+gateway=$STATIC_GW
+dns=$STATIC_DNS
 EOF
 mkfs.ext4 -q -L "$CONF_LABEL" -d "$CFG_DIR" "$CFG_IMG" 16384 \
   || die "生成配置盘失败"
@@ -233,7 +241,7 @@ if [[ $INSTALL_MARKER != "yes" ]]; then
   die "安装未在 ${TIMEOUT}s 内完成（state=$INSTALL_STATE, accel=$ACCEL）；详见 $REPORT 与 $INSTALL_LOG"
 fi
 
-# --- 首次登录阶段：从安装盘引导 ---
+# --- 首次登录阶段：从安装盘引导，先串口控制台登录，再 SSH ---
 log "首次登录阶段：从安装盘引导"
 # 复用安装阶段的 OVMF 变量；安装器用 --no-nvram 不写启动项，固件依赖
 # ESP 上的 \EFI\BOOT\BOOTX64.EFI 兜底路径（安装器已复制）。
@@ -248,21 +256,124 @@ qemu-system-x86_64 \
   -drive "file=$DISK,if=none,id=xbitsdisk,format=qcow2" \
   -device "virtio-blk-pci,drive=xbitsdisk,bootindex=1" \
   -boot order=c \
-  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+  -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-${STATIC_IP%/*}:22" \
   -device "virtio-net-pci,netdev=n0,mac=$NIC_MAC" \
-  -serial "file:$LOGIN_LOG" \
+  -serial "unix:$LOGIN_SOCK,server=on,wait=off" \
   -no-reboot &
 QEMU_PID=$!
 trap 'stop_qemu' EXIT
 
-# 等 SSH 可用（TCG 下首次启动慢，最多约 20 分钟）。
+# --- P2：串口控制台真实登录 ---
+log "控制台登录：等待串口并交互（超时 ${CONSOLE_TIMEOUT}s）"
+CONSOLE_OK="no"
+CONSOLE_RC=0
+python3 - "$LOGIN_SOCK" "$LOGIN_LOG" "xbits" "$PW_PLAIN" "$CONSOLE_TIMEOUT" <<'PY' || CONSOLE_RC=$?
+import re
+import select
+import socket
+import sys
+import time
+
+sock_path, log_path, user, password, timeout_s = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+)
+connect_deadline = time.time() + 120
+login_deadline = time.time() + timeout_s
+
+sock = None
+while time.time() < connect_deadline:
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(sock_path)
+        break
+    except OSError:
+        sock = None
+        time.sleep(1)
+
+with open(log_path, "ab", buffering=0) as logf:
+    if sock is None:
+        logf.write(b"\n[console] cannot connect to serial socket\n")
+        sys.exit(3)
+    sock.setblocking(False)
+    buf = b""
+    state = "login"
+    while time.time() < login_deadline:
+        readable, _, _ = select.select([sock], [], [], 1.0)
+        if not readable:
+            continue
+        try:
+            data = sock.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            break
+        if not data:
+            break
+        logf.write(data)
+        buf += data
+        if len(buf) > 65536:
+            buf = buf[-65536:]
+        low = buf.lower()
+        if state == "login":
+            if b"login incorrect" in low:
+                logf.write(b"\n[console] login incorrect\n")
+                break
+            if b"login:" in low:
+                sock.sendall((user + "\n").encode())
+                state = "password"
+                buf = b""
+        elif state == "password":
+            if b"login incorrect" in low:
+                logf.write(b"\n[console] login incorrect\n")
+                break
+            if b"password:" in low:
+                sock.sendall((password + "\n").encode())
+                state = "shell"
+                buf = b""
+        elif state == "shell":
+            if b"login:" in low:
+                # 密码被拒会回到 login 提示；重试一次用户名。
+                sock.sendall((user + "\n").encode())
+                state = "password"
+                buf = b""
+            elif b"$ " in buf or b"# " in buf:
+                sock.sendall(b"printf 'XBITS_%s\\n' CONSOLE_LOGIN_OK; id; uname -r\n")
+                state = "marker"
+                buf = b""
+        elif state == "marker":
+            if b"XBITS_CONSOLE_LOGIN_OK" in buf and b"uid=" in buf:
+                sock.sendall(b"printf 'XBITS_%s\\n' CONSOLE_DONE\n")
+                state = "done"
+        elif state == "done":
+            if b"XBITS_CONSOLE_DONE" in buf:
+                break
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+with open(log_path, "rb") as f:
+    text = f.read().decode("utf-8", "replace")
+ok = ("XBITS_CONSOLE_LOGIN_OK" in text and re.search(r"uid=\d+\([^)]*\)", text) is not None)
+sys.exit(0 if ok else 4)
+PY
+
+if [[ $CONSOLE_RC -ne 0 ]]; then
+  log "控制台串口尾部（$LOGIN_LOG）："
+  tail -n 60 "$LOGIN_LOG" >&2 2>/dev/null || :
+  die "串口控制台登录失败（rc=$CONSOLE_RC，accel=$ACCEL）；详见 $LOGIN_LOG"
+fi
+CONSOLE_OK="yes"
+log "控制台登录成功（用户名/密码交互 + id 校验）"
+
+# --- SSH 首次登录（accept-new，记录指纹） ---
 SSH_OK="no"
-for _ in $(seq 1 120); do
+for _ in $(seq 1 60); do
   if ! kill -0 "$QEMU_PID" 2>/dev/null; then
     break
   fi
   if sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
-      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
       -o ConnectTimeout=10 -o PreferredAuthentications=password \
       "xbits@127.0.0.1" 'echo LOGIN_OK' 2>/dev/null | grep -q LOGIN_OK; then
     SSH_OK="yes"
@@ -274,43 +385,67 @@ done
 if [[ $SSH_OK != "yes" ]]; then
   log "登录阶段串口尾部（$LOGIN_LOG）："
   tail -n 60 "$LOGIN_LOG" >&2 2>/dev/null || :
-  die "首次登录失败：SSH 在等待窗口内不可用（accel=$ACCEL）；详见 $LOGIN_LOG"
+  die "首次 SSH 登录失败：SSH 在等待窗口内不可用（accel=$ACCEL）；详见 $LOGIN_LOG"
 fi
 
+SSH_FP=""
+SSH_FP=$(ssh-keygen -lf "$KNOWN_HOSTS" 2>/dev/null | head -1 | awk '{print $2}') \
+  || SSH_FP=""
+[[ -n $SSH_FP ]] || die "未能从 known_hosts 读取 SSH host key 指纹"
+
 sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
-  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
   -o PreferredAuthentications=password \
   "xbits@127.0.0.1" '
     echo "=== failed units ==="
     systemctl --failed --no-pager --plain
     echo "=== listen sockets ==="
     ss -H -ltn
+    echo "=== listen udp ==="
+    ss -H -lun
     echo "=== ip addr ==="
     ip -4 -brief addr
+    echo "=== routes ==="
+    ip -4 route
     echo "=== snapd ==="
     if command -v snap >/dev/null 2>&1; then echo SNAPD_PRESENT; else echo SNAPD_ABSENT; fi
     echo "=== root fs ==="
     findmnt -n -o SOURCE,FSTYPE /
     echo "=== boot efi fs ==="
     findmnt -n -o SOURCE,FSTYPE /boot/efi
-    echo "=== initramfs config ==="
-    grep -qx dm-mod /etc/initramfs-tools/modules && echo INITRAMFS_DM_MOD
-    grep -E "^MODULES=" /etc/initramfs-tools/initramfs.conf
+    echo "=== host keys ==="
+    for k in /etc/ssh/ssh_host_*_key; do
+      if [ -e "$k" ]; then
+        stat -c "%a %U %G %n" "$k" "$k.pub"
+      else
+        echo NO_HOST_KEY
+      fi
+    done
+    ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub 2>/dev/null || echo NO_FINGERPRINT
+    echo "=== initramfs dm-mod ==="
+    /usr/sbin/lsinitramfs "/boot/initrd.img-$(uname -r)" 2>/dev/null | grep -m1 "dm-mod" || echo NO_DM_MOD
+    echo "=== grub root ==="
+    grep -m1 -E "^[[:space:]]*linux[[:space:]]" /boot/grub/grub.cfg || echo NO_GRUB_LINUX
+    echo "=== kernel cmdline ==="
+    cat /proc/cmdline
     echo "=== boot files ==="
-    ls -l /boot/vmlinuz-* /boot/initrd.img-* /boot/grub/grub.cfg
+    stat -c "%a %U %n %s" /boot/vmlinuz-* /boot/initrd.img-* /boot/grub/grub.cfg
     echo "=== netplan ==="
     test -f /etc/netplan/00-xbits-static.yaml && echo NETPLAN_PRESENT
+    cat /etc/netplan/00-xbits-static.yaml
     echo "=== networkd ==="
     systemctl is-enabled systemd-networkd
     systemctl is-active systemd-networkd
     echo "=== resolv ==="
     cat /etc/resolv.conf
+    echo "=== dns resolve ==="
+    getent hosts example.com || echo DNS_RESOLVE_FAIL
     echo "=== hostname ==="
     cat /etc/hostname
     echo "=== groups ==="
     id -nG
     echo "=== disk ==="
-    lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
+    lsblk -b -o NAME,SIZE,TYPE,PTTYPE,PARTTYPENAME,FSTYPE,MOUNTPOINTS
   ' > "$EVIDENCE" 2>&1 || die "证据采集失败（SSH 命令返回非零）；详见 $EVIDENCE"
 
 stop_qemu
@@ -322,14 +457,28 @@ FAILED_LIST=$(awk '/=== failed units ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" \
 PORTS=$(awk '/=== listen sockets ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" \
   | awk '{print $4}' | sed 's#.*:##' | sort -un | tr '\n' ' ')
 PORTS=${PORTS% }
+UDP_PORTS=$(awk '/=== listen udp ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" \
+  | awk '{print $4}' | sed 's#.*:##' | sort -un | tr '\n' ' ')
+UDP_PORTS=${UDP_PORTS% }
 SNAPD_STATE=$(grep -oE 'SNAPD_(PRESENT|ABSENT)' "$EVIDENCE" | head -1) || SNAPD_STATE=""
 ROOT_LINE=$(awk '/=== root fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ROOT_LINE=""
 ESP_LINE=$(awk '/=== boot efi fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ESP_LINE=""
 IP_LINE=$(awk '/=== ip addr ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || IP_LINE=""
+ROUTE_LINE=$(awk '/=== routes ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || ROUTE_LINE=""
+HOSTKEY_LINES=$(awk '/=== host keys ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || HOSTKEY_LINES=""
 DM_MOD="no"
-if grep -q 'INITRAMFS_DM_MOD' "$EVIDENCE"; then
+if grep -q 'dm-mod' <<< "$(awk '/=== initramfs dm-mod ===/{f=1;next} /===/{f=0} f' "$EVIDENCE")"; then
   DM_MOD="yes"
 fi
+GRUB_LINE=$(awk '/=== grub root ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || GRUB_LINE=""
+CMDLINE=$(awk '/=== kernel cmdline ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || CMDLINE=""
+BOOT_LINES=$(awk '/=== boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || BOOT_LINES=""
+NETPLAN_YAML=$(awk '/=== netplan ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || NETPLAN_YAML=""
+RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n' ' ') \
+  || RESOLV_LINE=""
+DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DNS_LINE=""
+DISK_LINES=$(awk '/=== disk ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DISK_LINES=""
+
 NETPLAN="no"
 if grep -q 'NETPLAN_PRESENT' "$EVIDENCE"; then
   NETPLAN="yes"
@@ -340,22 +489,32 @@ NETWORKD_LINE=$(awk '/=== networkd ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr
 if [[ -n ${NETWORKD_LINE:-} ]]; then
   NETWORKD=$NETWORKD_LINE
 fi
-RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n' ' ') \
-  || RESOLV_LINE=""
-BOOT_LINES=$(awk '/=== boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || BOOT_LINES=""
+
+# grub.cfg 与 /proc/cmdline 的 root= 必须一致且指向 vg_xbits/lv_root。
+GRUB_ROOT=$(grep -oE 'root=[^ ]+' <<< "$GRUB_LINE" | head -1) || GRUB_ROOT=""
+CMDLINE_ROOT=$(grep -oE 'root=[^ ]+' <<< "$CMDLINE" | head -1) || CMDLINE_ROOT=""
+DEFAULT_ROUTE=""
+DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
 
 {
+  printf 'console_login: %s\n' "$CONSOLE_OK"
   printf 'ssh_login: %s\n' "$SSH_OK"
+  printf 'ssh_host_fingerprint: %s\n' "$SSH_FP"
   printf 'failed_units: %s\n' "${FAILED_LIST:-none}"
   printf 'listen_ports: %s\n' "${PORTS:-none}"
+  printf 'listen_udp_ports: %s\n' "${UDP_PORTS:-none}"
   printf 'snapd_on_target: %s\n' "${SNAPD_STATE:-unknown}"
   printf 'root_fs: %s\n' "${ROOT_LINE:-unknown}"
   printf 'esp_fs: %s\n' "${ESP_LINE:-unknown}"
+  printf 'grub_root: %s\n' "${GRUB_ROOT:-unknown}"
+  printf 'cmdline_root: %s\n' "${CMDLINE_ROOT:-unknown}"
   printf 'ip_addr: %s\n' "$(printf '%s' "$IP_LINE" | tr '\n' ';')"
+  printf 'default_route: %s\n' "${DEFAULT_ROUTE:-none}"
   printf 'initramfs_dm_mod: %s\n' "$DM_MOD"
   printf 'netplan: %s\n' "$NETPLAN"
   printf 'networkd: %s\n' "$NETWORKD"
   printf 'resolv_conf: %s\n' "${RESOLV_LINE:-unknown}"
+  printf 'dns_resolve: %s\n' "$(printf '%s' "$DNS_LINE" | tr '\n' ';')"
   printf 'login_log_bytes: %s\n' "$(stat -c %s "$LOGIN_LOG" 2>/dev/null || echo 0)"
   printf 'note: QEMU/TCG 数据仅作参考，不作 FP-04/FP-05 验收\n'
 } >> "$REPORT"
@@ -367,11 +526,14 @@ if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"
 fi
 if ! printf '%s\n' $PORTS | grep -qx '22'; then
-  die "目标系统未监听 22（SSH 未就绪）；实际: ${PORTS:-none}"
+  die "目标系统未监听 TCP 22（SSH 未就绪）；实际: ${PORTS:-none}"
 fi
 NON_22=$(printf '%s\n' $PORTS | grep -vx '22' | grep -v '^$') || NON_22=""
 if [[ -n $NON_22 ]]; then
-  die "目标系统监听了非 22 端口: $(printf '%s' "$NON_22" | tr '\n' ' ')"
+  die "目标系统监听了非 22 的 TCP 端口: $(printf '%s' "$NON_22" | tr '\n' ' ')"
+fi
+if [[ -n $UDP_PORTS ]]; then
+  die "目标系统存在 UDP 监听端口（应无）: $UDP_PORTS"
 fi
 if ! printf '%s' "$ROOT_LINE" | grep -q 'ext4'; then
   die "根文件系统不是 ext4: ${ROOT_LINE:-unknown}"
@@ -382,11 +544,29 @@ fi
 if ! printf '%s' "$ESP_LINE" | grep -q 'vfat'; then
   die "ESP 未以 vfat 挂载在 /boot/efi: ${ESP_LINE:-unknown}"
 fi
-if ! printf '%s' "$IP_LINE" | grep -q '10\.0\.2\.15/24'; then
-  die "静态 IP 10.0.2.15/24 未生效: ${IP_LINE:-none}"
+if ! printf '%s' "$IP_LINE" | grep -q "$STATIC_IP"; then
+  die "静态 IP $STATIC_IP 未生效: ${IP_LINE:-none}"
+fi
+if ! printf '%s' "$ROUTE_LINE" | grep -qE "^default via ${STATIC_GW}([[:space:]]|$)"; then
+  die "默认路由未指向 $STATIC_GW: $ROUTE_LINE"
+fi
+if ! printf '%s' "$NETPLAN_YAML" | grep -q "$STATIC_IP"; then
+  die "netplan 未包含静态地址 $STATIC_IP"
+fi
+if ! printf '%s' "$NETPLAN_YAML" | grep -q "via: $STATIC_GW"; then
+  die "netplan 未包含默认网关 $STATIC_GW"
+fi
+if ! printf '%s' "$NETPLAN_YAML" | grep -q "$STATIC_DNS"; then
+  die "netplan 未包含 DNS $STATIC_DNS"
+fi
+if ! printf '%s' "$NETPLAN_YAML" | grep -q 'macaddress:'; then
+  die "netplan 未按 MAC 匹配网卡"
+fi
+if [[ $DNS_LINE == *DNS_RESOLVE_FAIL* ]] || ! printf '%s' "$DNS_LINE" | grep -q 'example\.com'; then
+  die "DNS 解析失败（resolv.conf/networkd 未生效）: ${DNS_LINE:-none}"
 fi
 if [[ $DM_MOD != "yes" ]]; then
-  die "initramfs 配置缺少 dm-mod，LVM 根无法启动"
+  die "initramfs 未包含 dm-mod，LVM 根无法启动"
 fi
 if [[ $NETPLAN != "yes" ]]; then
   die "目标系统缺少安装器写入的静态 netplan 配置"
@@ -397,12 +577,38 @@ fi
 if ! printf '%s' "$NETWORKD" | grep -q 'active'; then
   die "systemd-networkd 未运行，静态 IP 未生效: ${NETWORKD:-unknown}"
 fi
-if ! printf '%s' "$RESOLV_LINE" | grep -q '10\.0\.2\.3'; then
+if ! printf '%s' "$RESOLV_LINE" | grep -q "$STATIC_DNS"; then
   die "resolv.conf 未写入安装时输入的 DNS: ${RESOLV_LINE:-none}"
 fi
-if ! grep -qF 'ESP 引导文件就位' "$INSTALL_LOG"; then
-  # ESP 以 umask=0077 挂载，普通用户无法读取；改由安装器（root）在串口日志中确认。
-  die "安装阶段未确认 ESP 引导产物（EFI/BOOT/BOOTX64.EFI + EFI/Xbits/grubx64.efi）"
+# P1：安装后系统必须存在唯一 host key，权限正确，且镜像内不存在（verify-iso 断言）。
+if [[ $HOSTKEY_LINES == *NO_HOST_KEY* ]]; then
+  die "安装后系统缺少 SSH host key"
+fi
+if ! printf '%s\n' "$HOSTKEY_LINES" | grep -qE '^600 root root /etc/ssh/ssh_host_[a-z0-9]+_key$'; then
+  die "SSH host 私钥不存在或权限不是 600 root: $(printf '%s' "$HOSTKEY_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$HOSTKEY_LINES" | grep -qE '^644 root root /etc/ssh/ssh_host_[a-z0-9]+_key\.pub$'; then
+  die "SSH host 公钥不存在或权限不是 644 root: $(printf '%s' "$HOSTKEY_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$HOSTKEY_LINES" | grep -q 'SHA256:'; then
+  die "未能获取 SSH host key 指纹"
+fi
+# AUD-4：grub.cfg 与内核命令行 root 指向 LVM 逻辑卷，且两者一致。
+if ! printf '%s' "$GRUB_ROOT" | grep -qE 'root=/dev/(mapper/)?vg_xbits[-/]lv_root'; then
+  die "grub.cfg root 不是 vg_xbits/lv_root: ${GRUB_ROOT:-unknown}"
+fi
+if [[ "$GRUB_ROOT" != "$CMDLINE_ROOT" ]]; then
+  die "grub.cfg root ($GRUB_ROOT) 与内核命令行 root ($CMDLINE_ROOT) 不一致"
+fi
+# AUD-4：GPT + ESP 实际 512MiB。
+if ! printf '%s' "$DISK_LINES" | grep -qE '(^|[^a-z0-9])vda[[:space:]]+[0-9]+[[:space:]]+disk[[:space:]]+gpt'; then
+  die "磁盘不是 GPT 分区表: $(printf '%s' "$DISK_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s' "$DISK_LINES" | grep -qE 'vda1[[:space:]]+536870912[[:space:]]+part[[:space:]]+gpt[[:space:]]+EFI System'; then
+  die "ESP 不是 512MiB 的 EFI System 分区: $(printf '%s' "$DISK_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s' "$DISK_LINES" | grep -qE 'vda2[[:space:]]+[0-9]+[[:space:]]+part[[:space:]]+gpt[[:space:]]+Linux LVM'; then
+  die "第二分区不是 Linux LVM: $(printf '%s' "$DISK_LINES" | tr '\n' ' ')"
 fi
 if ! printf '%s' "$BOOT_LINES" | grep -q 'initrd.img-'; then
   die "目标系统 /boot 缺少 initramfs（LVM 根无法启动）"
@@ -410,7 +616,14 @@ fi
 if ! printf '%s' "$BOOT_LINES" | grep -q 'grub.cfg'; then
   die "目标系统 /boot/grub/grub.cfg 缺失"
 fi
+if ! printf '%s' "$BOOT_LINES" | grep -q 'vmlinuz-'; then
+  die "目标系统 /boot 缺少内核镜像"
+fi
+if ! grep -qF 'ESP 引导文件就位' "$INSTALL_LOG"; then
+  # ESP 以 umask=0077 挂载，普通用户无法读取；改由安装器（root）在串口日志中确认。
+  die "安装阶段未确认 ESP 引导产物（EFI/BOOT/BOOTX64.EFI + EFI/Xbits/grubx64.efi）"
+fi
 
-log "安装与首次登录验证通过（ports=$PORTS, root=$ROOT_LINE）"
-printf 'qemu_install_login: PASS (ports=%s, root=%s, ip=10.0.2.15/24, snapd=%s)\n' \
-  "$PORTS" "$ROOT_LINE" "${SNAPD_STATE:-unknown}"
+log "安装与双登录验证通过（console=ok, ssh=ok, ports=$PORTS, root=$ROOT_LINE）"
+printf 'qemu_install_login: PASS (console=ok, ssh=ok, ports=%s, root=%s, ip=%s, snapd=%s)\n' \
+  "$PORTS" "$ROOT_LINE" "$STATIC_IP" "${SNAPD_STATE:-unknown}"

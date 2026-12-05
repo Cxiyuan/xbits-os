@@ -248,6 +248,15 @@ if (( ${#VIOLATIONS[@]} > 0 )); then
 fi
 log "禁止清单校验通过: ${#REMOVE_PKGS[@]} 项均不存在"
 
+# P1：镜像不得携带任何 SSH host key（否则所有安装实例共享同一私钥）。
+# openssh-server 的包安装脚本会在构建期生成 host key；必须在打包前删除，
+# 由安装器在目标系统内为每个实例重新生成（ssh-keygen -A）。
+log "移除构建期生成的 SSH host key"
+rm -f "$ROOTFS"/etc/ssh/ssh_host_*
+if compgen -G "$ROOTFS/etc/ssh/ssh_host_*" >/dev/null; then
+  die "目标 rootfs 仍存在 SSH host key，镜像会泄露共享私钥"
+fi
+
 KERNEL_CONFIG=$(find "$ROOTFS/boot" -maxdepth 1 -type f -name 'config-*' | sort -V | tail -n 1)
 [[ -n $KERNEL_CONFIG ]] || die "rootfs 内缺少内核配置 /boot/config-*"
 KERNEL_VERSION=${KERNEL_CONFIG##*/config-}

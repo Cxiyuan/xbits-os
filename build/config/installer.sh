@@ -138,7 +138,29 @@ collect_interactive() {
 }
 
 # ---------------------------------------------------------------- 参数校验
+is_ipv4() {
+  local ip=$1 octet
+  local -a octets=()
+  [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS=. read -r -a octets <<< "$ip"
+  for octet in "${octets[@]}"; do
+    (( 10#$octet <= 255 )) || return 1
+  done
+}
+
+is_cidr() {
+  local cidr=$1 ip prefix
+  [[ $cidr == */* ]] || return 1
+  ip=${cidr%/*}
+  prefix=${cidr#*/}
+  is_ipv4 "$ip" || return 1
+  [[ $prefix =~ ^[0-9]{1,2}$ ]] || return 1
+  (( 10#$prefix >= 1 && 10#$prefix <= 32 ))
+}
+
 validate_config() {
+  local dns_entry
+  local -a dns_entries=()
   [[ -n ${CFG_DISK:-} && -b ${CFG_DISK:-} ]] || fail "目标磁盘无效: ${CFG_DISK:-<空>}"
   # 防止配置盘的设备名与目标磁盘相同/被误指：一旦相同会直接擦掉安装源配置盘。
   if [[ -n ${CONF_DEV:-} ]]; then
@@ -148,13 +170,19 @@ validate_config() {
     [[ $target_real != "$conf_real" ]] \
       || fail "目标磁盘与配置盘是同一设备（$CFG_DISK），拒绝继续"
   fi
-  [[ -n ${CFG_HOSTNAME:-} ]] || fail "缺少 hostname"
-  [[ -n ${CFG_USERNAME:-} ]] || fail "缺少 username"
-  [[ $CFG_USERNAME =~ ^[a-z][a-z0-9_-]*$ ]] || fail "用户名非法（小写字母开头）: $CFG_USERNAME"
+  [[ ${CFG_HOSTNAME:-} =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+    || fail "主机名非法（小写字母/数字/连字符，首尾非连字符）: ${CFG_HOSTNAME:-<空>}"
+  [[ ${CFG_USERNAME:-} =~ ^[a-z][a-z0-9_-]*$ ]] \
+    || fail "用户名非法（小写字母开头，仅小写字母/数字/_/-）: ${CFG_USERNAME:-<空>}"
   [[ -n ${CFG_PASSWORD:-} ]] || fail "缺少 password"
-  [[ ${CFG_IP:-} =~ ^[0-9.]+/[0-9]+$ ]] || fail "IP 必须为 CIDR 形式: ${CFG_IP:-<空>}"
-  [[ -n ${CFG_GATEWAY:-} ]] || fail "缺少 gateway"
+  is_cidr "${CFG_IP:-}" || fail "IP 必须为合法 IPv4 CIDR（如 192.168.1.10/24）: ${CFG_IP:-<空>}"
+  is_ipv4 "${CFG_GATEWAY:-}" || fail "网关必须是合法 IPv4: ${CFG_GATEWAY:-<空>}"
   [[ -n ${CFG_DNS:-} ]] || fail "缺少 dns"
+  IFS=, read -r -a dns_entries <<< "$CFG_DNS"
+  for dns_entry in "${dns_entries[@]}"; do
+    dns_entry=${dns_entry//[[:space:]]/}
+    is_ipv4 "$dns_entry" || fail "DNS 必须是合法 IPv4（可用逗号分隔多个）: $dns_entry"
+  done
   [[ -f $SOURCE_SQUASHFS ]] || fail "安装介质缺少目标系统镜像: $SOURCE_SQUASHFS"
 }
 
@@ -267,10 +295,17 @@ nic_mac() {
 }
 
 write_netplan() {
-  local nic mac
+  local nic mac dns_entry dns_yaml="" resolv_lines=""
+  local -a dns_entries=()
   nic=$(detect_nic)
   mac=$(nic_mac "$nic")
-  log "写 netplan 静态配置（网卡 $nic MAC $mac -> $CFG_IP，网关 $CFG_GATEWAY，DNS $CFG_DNS）"
+  IFS=, read -r -a dns_entries <<< "$CFG_DNS"
+  for dns_entry in "${dns_entries[@]}"; do
+    dns_entry=${dns_entry//[[:space:]]/}
+    dns_yaml+="${dns_yaml:+, }$dns_entry"
+    resolv_lines+="nameserver $dns_entry"$'\n'
+  done
+  log "写 netplan 静态配置（网卡 $nic MAC $mac -> $CFG_IP，网关 $CFG_GATEWAY，DNS $dns_yaml）"
   mkdir -p "$TARGET/etc/netplan"
   cat > "$TARGET/etc/netplan/00-xbits-static.yaml" <<EOF
 # 由 Xbits 安装器生成：安装时输入的静态网络配置。
@@ -286,7 +321,7 @@ network:
         - to: default
           via: $CFG_GATEWAY
       nameservers:
-        addresses: [$CFG_DNS]
+        addresses: [$dns_yaml]
 EOF
   chmod 0600 "$TARGET/etc/netplan/00-xbits-static.yaml"
   # 目标系统不应残留 live 环境的临时配置。
@@ -302,10 +337,10 @@ EOF
   # 目标系统未安装 systemd-resolved，networkd 不会代写 resolv.conf：
   # 直接把安装时输入的 DNS 写入 resolv.conf，保证域名解析可用。
   # prepare_chroot 不再覆盖该文件（不会把 live 环境的 DNS 带进目标系统）。
-  cat > "$TARGET/etc/resolv.conf" <<EOF
-# 由 Xbits 安装器生成：静态 DNS（netplan 同步声明 nameservers）。
-nameserver $CFG_DNS
-EOF
+  {
+    printf '# 由 Xbits 安装器生成：静态 DNS（netplan 同步声明 nameservers）。\n'
+    printf '%s' "$resolv_lines"
+  } > "$TARGET/etc/resolv.conf"
 }
 
 write_identity() {
@@ -321,9 +356,12 @@ EOF
   if chroot "$TARGET" id "$CFG_USERNAME" >/dev/null 2>&1; then
     log "用户 $CFG_USERNAME 已存在，更新密码与组"
   else
-    chroot "$TARGET" useradd -m -s /bin/bash -G sudo "$CFG_USERNAME" \
+    chroot "$TARGET" useradd -m -s /bin/bash "$CFG_USERNAME" \
       || fail "创建用户失败: $CFG_USERNAME"
   fi
+  # 无论新建还是已存在，都确保在 sudo 组（重复执行幂等）。
+  chroot "$TARGET" usermod -aG sudo "$CFG_USERNAME" \
+    || fail "把 $CFG_USERNAME 加入 sudo 组失败"
   printf '%s:%s\n' "$CFG_USERNAME" "$CFG_PASSWORD" | chroot "$TARGET" chpasswd \
     || fail "设置密码失败"
 }
@@ -341,6 +379,23 @@ EOF
   mkdir -p "$TARGET/etc/systemd/system/multi-user.target.wants"
   chroot "$TARGET" systemctl enable ssh.service \
     || fail "启用 ssh.service 失败"
+
+  # P1：镜像内不含 host key；为每个安装实例生成唯一 host key 并固定权限。
+  log "为安装实例生成独立 SSH host key"
+  rm -f "$TARGET"/etc/ssh/ssh_host_*
+  chroot "$TARGET" ssh-keygen -A || fail "ssh-keygen -A 失败"
+  local key pub count=0
+  for key in "$TARGET"/etc/ssh/ssh_host_*_key; do
+    [[ -f $key ]] || continue
+    pub="$key.pub"
+    [[ -f $pub ]] || fail "host key 缺少公钥: $pub"
+    chown root:root "$key" "$pub"
+    chmod 0600 "$key"
+    chmod 0644 "$pub"
+    count=$((count + 1))
+  done
+  (( count > 0 )) || fail "未生成任何 SSH host key"
+  log "已生成 $count 个 SSH host key（私钥 600 root，公钥 644 root）"
 }
 
 disable_live_only_units() {
@@ -406,16 +461,28 @@ setup_lvm_initramfs() {
   [[ -s "$TARGET/boot/initrd.img-$kver" ]] || fail "目标系统缺少 initramfs: initrd.img-$kver"
 }
 
+grub_default_set() {
+  # grub_default_set <KEY> <VALUE>：改写 /etc/default/grub（存在则替换，否则追加）。
+  # 直接写主配置而不是依赖 grub.d 扩展，确保 grub-mkconfig 一定读到。
+  local key=$1 value=$2 file="$TARGET/etc/default/grub"
+  if [[ ! -f $file ]]; then
+    printf '# 由 Xbits 安装器创建\n' > "$file"
+  fi
+  if grep -qE "^${key}=" "$file"; then
+    sed -i "s#^${key}=.*#${key}=\"${value}\"#" "$file"
+  else
+    printf '%s="%s"\n' "$key" "$value" >> "$file"
+  fi
+}
+
 install_grub() {
   log "安装 GRUB（UEFI，Secure Boot 已取消，无需 shim）"
+  # LVM 根使用稳定设备路径（/dev/mapper/vg_xbits-lv_root），便于验收与排障。
+  grub_default_set GRUB_DISABLE_LINUX_UUID true
   # live 环境若通过串口引导，则安装后系统同样把内核日志输出到串口：
-  # 既便于远程诊断，也让 CI 在引导失败时拿到串口证据。物理机未用串口引导时不加。
+  # 既便于远程诊断，也让控制台登录与 CI 都能拿到串口证据。物理机未用串口引导时不加。
   if grep -q 'console=ttyS0' /proc/cmdline; then
-    mkdir -p "$TARGET/etc/default/grub.d"
-    cat > "$TARGET/etc/default/grub.d/99-xbits-console.cfg" <<'EOF'
-# 由 Xbits 安装器生成：live 环境使用串口控制台时，安装后系统保留串口输出。
-GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200n8"
-EOF
+    grub_default_set GRUB_CMDLINE_LINUX "console=tty0 console=ttyS0,115200n8"
     log "已配置安装后系统串口控制台（检测到 live 使用 console=ttyS0）"
   fi
 
@@ -440,6 +507,14 @@ EOF
 
   chroot "$TARGET" grub-mkconfig -o /boot/grub/grub.cfg || fail "grub-mkconfig 失败"
   [[ -s "$TARGET/boot/grub/grub.cfg" ]] || fail "grub.cfg 为空"
+  # grub.cfg 不含机密；设为可读以便验收（Ubuntu 默认 0644）。
+  chmod 0644 "$TARGET/boot/grub/grub.cfg"
+  local linux_line
+  linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$TARGET/boot/grub/grub.cfg") \
+    || fail "grub.cfg 缺少 linux 启动行"
+  [[ $linux_line =~ root=/dev/(mapper/)?vg_xbits[-/]lv_root ]] \
+    || fail "grub.cfg 根设备不是 vg_xbits/lv_root: $linux_line"
+  log "grub.cfg 根设备: $(printf '%s\n' "$linux_line" | tr ' ' '\n' | grep '^root=' | head -1)"
 }
 
 # ---------------------------------------------------------------- 主流程
@@ -456,10 +531,18 @@ main() {
   fi
   validate_config
 
-  # 清理残留挂载/卷组（重复运行或异常中断后的恢复）。
+  # 清理残留挂载/卷组（重复运行或异常中断后的恢复）。不使用 `|| :` 吞错：
+  # 只要能检测到残留就显式处理，处理失败即中止。
   cleanup_chroot
-  if mountpoint -q "$TARGET"; then umount "$TARGET" || fail "无法卸载 $TARGET"; fi
-  vgchange -an "$VG_NAME" >/dev/null 2>&1 || :
+  if mountpoint -q "$TARGET/boot/efi"; then
+    umount "$TARGET/boot/efi" || fail "无法卸载残留 ESP 挂载: $TARGET/boot/efi"
+  fi
+  if mountpoint -q "$TARGET"; then
+    umount "$TARGET" || fail "无法卸载 $TARGET"
+  fi
+  if vgs "$VG_NAME" >/dev/null 2>&1; then
+    vgchange -an "$VG_NAME" >/dev/null 2>&1 || fail "停用残留卷组失败: $VG_NAME"
+  fi
 
   partition_disk
   mkfs_and_lvm
@@ -469,12 +552,14 @@ main() {
   # 若先挂载再解包，unsquashfs 会往 ESP 上写文件。
   mount_esp
   write_fstab
-  write_netplan
-  write_identity
 
+  # AUD-8：先准备 chroot（/dev、/proc、/sys、/dev/pts），再执行需要 chroot 的步骤
+  # （systemctl enable / useradd / ssh-keygen），避免依赖“恰好可用”的环境。
   prepare_chroot
   # 从这里开始若失败必须卸载，故用 trap 保证清理。
   trap 'cleanup_chroot' EXIT
+  write_netplan
+  write_identity
   enable_ssh
   disable_live_only_units
   setup_lvm_initramfs
@@ -487,10 +572,12 @@ main() {
   # 卸载失败说明仍有写入未落盘，不能静默重启。
   umount "$TARGET/boot/efi" || fail "卸载 ESP 失败"
   umount "$TARGET" || fail "卸载根失败"
-  vgchange -an "$VG_NAME" >/dev/null 2>&1 || log "警告：停用卷组失败"
+  vgchange -an "$VG_NAME" || fail "停用卷组失败: $VG_NAME"
   log "安装完成，重启进入首次登录"
   # 重启：CI 用 -no-reboot 让 QEMU 退出，作为「安装已完成」的可靠信号。
-  systemctl reboot || reboot -f
+  if ! systemctl reboot; then
+    fail "重启命令执行失败（安装已完成，但未重启）"
+  fi
 }
 
 main "$@"

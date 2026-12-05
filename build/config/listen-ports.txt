@@ -10,12 +10,13 @@
 # 消费方：scripts/check-config.sh（存在性、格式与"仅 SSH 放行"断言）。
 # 责任人：dev-agent；放行项变更属 FP-12 安全基线范围。
 #
-# Phase 1 现状：base-packages.txt 尚未安装 openssh-server（FP-12/TASK-13 引入）。
+# Phase 2 现状：目标层已安装 openssh-server 并由安装器启用（首次登录依赖），
+# 其余服务一律不监听/不放行。安全加固（密钥登录、限源等）属 FP-12/TASK-13。
 # 本清单定义基线目标：除 SSH 外无放行项，其余端口一律拒绝。
 # 校验口径：check-config.sh 断言 allow 项有且只有 tcp/22/ssh 一条。
 
 # --- 唯一放行的入站服务 ---
-tcp 22 ssh allow        # FP-12/TASK-13：唯一放行的入站服务（当前镜像尚未安装，TASK-13 引入后生效）
+tcp 22 ssh allow        # 唯一放行的入站服务（目标层已安装并在安装后启用）
 
 # --- 显式拒绝（默认镜像中不得监听/放行） ---
 tcp 21 ftp deny
