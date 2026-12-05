@@ -68,7 +68,8 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
   7. `unsquashfs -f -d /target /cdrom/casper/filesystem.squashfs`（离线，无外网依赖）；
   8. 写 fstab(UUID)、netplan 静态配置、hostname/hosts、管理员账号（sudo）、启用 ssh；
   9. chroot 内重建 initramfs（`dm-mod` + `MODULES=most`）并 `grub-install --target=x86_64-efi
-     --no-nvram`，复制 `\EFI\BOOT\BOOTX64.EFI` 兜底，`grub-mkconfig`，卸载后重启。
+     --no-nvram`，复制 `\EFI\BOOT\BOOTX64.EFI` 兜底，`grub-mkconfig`，屏蔽仅 live 使用的
+     casper 单元，卸载后重启。
 - 离线：安装过程只使用 ISO/安装介质内的 squashfs 与 live 层工具，不访问公网 apt 源。
 - 校验（构建期 + 产物期共用同一份 `target-forbidden.txt`，AUD-5）：
   - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；并断言目标层含

@@ -343,6 +343,21 @@ EOF
     || fail "启用 ssh.service 失败"
 }
 
+disable_live_only_units() {
+  # casper 是 live 介质组件：其单元在安装后系统上没有 /cdrom 会失败。
+  # 屏蔽而不是卸载包（目标 rootfs 同时是 live 层 lowerdir，不能删 live 依赖）。
+  log "屏蔽仅用于 live 介质的 systemd 单元"
+  local unit unitfile
+  for unit in casper-md5check.service casper.service; do
+    unitfile="$TARGET/usr/lib/systemd/system/$unit"
+    [[ -f $unitfile ]] || unitfile="$TARGET/lib/systemd/system/$unit"
+    if [[ -f $unitfile ]]; then
+      chroot "$TARGET" systemctl mask "$unit" || fail "屏蔽 $unit 失败"
+      log "已屏蔽 $unit（仅 live 使用）"
+    fi
+  done
+}
+
 prepare_chroot() {
   log "准备 chroot 环境"
   mount --bind /dev "$TARGET/dev" || fail "bind /dev 失败"
@@ -419,6 +434,9 @@ EOF
   mkdir -p "$esp_efi/BOOT"
   cp "$esp_efi/Xbits/grubx64.efi" "$esp_efi/BOOT/BOOTX64.EFI" \
     || fail "复制 BOOTX64.EFI 失败"
+  [[ -f "$esp_efi/BOOT/BOOTX64.EFI" ]] || fail "ESP 缺少 /EFI/BOOT/BOOTX64.EFI"
+  # 记录到串口日志：安装后系统无 root 权限时 CI 也能核验 ESP 引导产物。
+  log "ESP 引导文件就位：EFI/BOOT/BOOTX64.EFI + EFI/Xbits/grubx64.efi"
 
   chroot "$TARGET" grub-mkconfig -o /boot/grub/grub.cfg || fail "grub-mkconfig 失败"
   [[ -s "$TARGET/boot/grub/grub.cfg" ]] || fail "grub.cfg 为空"
@@ -458,6 +476,7 @@ main() {
   # 从这里开始若失败必须卸载，故用 trap 保证清理。
   trap 'cleanup_chroot' EXIT
   enable_ssh
+  disable_live_only_units
   setup_lvm_initramfs
   install_grub
   cleanup_chroot
