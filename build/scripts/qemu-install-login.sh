@@ -119,7 +119,8 @@ LOGIN_SOCK="$OUT_DIR/login.sock"
 REPORT="$OUT_DIR/qemu-install-login.txt"
 EVIDENCE="$OUT_DIR/login-evidence.txt"
 KNOWN_HOSTS="$OUT_DIR/known_hosts"
-rm -f "$DISK" "$CFG_IMG" "$INSTALL_LOG" "$LOGIN_LOG" "$LOGIN_SOCK" "$REPORT" "$EVIDENCE" "$KNOWN_HOSTS"
+EBPF_LOG="$OUT_DIR/ebpf-selftest.log"
+rm -f "$DISK" "$CFG_IMG" "$INSTALL_LOG" "$LOGIN_LOG" "$LOGIN_SOCK" "$REPORT" "$EVIDENCE" "$KNOWN_HOSTS" "$EBPF_LOG"
 
 qemu-img create -f qcow2 "$DISK" 20G >/dev/null
 
@@ -396,6 +397,34 @@ SSH_FP=$(ssh-keygen -lf "$KNOWN_HOSTS" 2>/dev/null | head -1 | awk '{print $2}')
   || SSH_FP=""
 [[ -n $SSH_FP ]] || die "未能从 known_hosts 读取 SSH host key 指纹"
 
+# --- 预装 deb 通道 + eBPF/XDP 自测（root） ---
+SELFTEST_LOCAL=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../selftest" && pwd)/ebpf-selftest.sh
+[[ -f $SELFTEST_LOCAL ]] || die "缺少 eBPF 自测脚本: $SELFTEST_LOCAL"
+log "复制 eBPF 自测脚本到目标系统并执行（root）"
+sshpass -p "$ROOT_PW" scp -P "$SSH_PORT" \
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
+  "$SELFTEST_LOCAL" "root@127.0.0.1:/tmp/xbits-ebpf-selftest.sh" \
+  || die "复制 eBPF 自测脚本失败"
+SELFTEST_RC=0
+sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
+  -o PreferredAuthentications=password \
+  "root@127.0.0.1" \
+  'bash /tmp/xbits-ebpf-selftest.sh; rc=$?; rm -f /tmp/xbits-ebpf-selftest.sh; exit $rc' \
+  > "$EBPF_LOG" 2>&1 || SELFTEST_RC=$?
+if (( SELFTEST_RC != 0 )); then
+  log "eBPF 自测日志尾部（$EBPF_LOG）："
+  tail -n 60 "$EBPF_LOG" >&2 2>/dev/null || :
+  die "eBPF/XDP 自测失败（rc=$SELFTEST_RC）；详见 $EBPF_LOG"
+fi
+for marker in FEATURE_PROBE_OK PROG_LOAD_OK XDP_ATTACH_OK XDP_DETACH_OK \
+  XDP_NATIVE_VETH_OK EBPF_SELFTEST_OK; do
+  if ! grep -q "$marker" "$EBPF_LOG"; then
+    die "eBPF 自测缺少标记: $marker（详见 $EBPF_LOG）"
+  fi
+done
+log "eBPF/XDP 自测通过（bpftool feature/load、XDP 挂载/卸载、native veth）"
+
 sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
   -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
   -o PreferredAuthentications=password \
@@ -450,6 +479,13 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     cat /etc/hostname
     echo "=== id ==="
     id
+    echo "=== preinstall package ==="
+    dpkg-query -W -f='${Package} ${Version} ${Status}\n' xbits-preinstall-selftest 2>/dev/null || echo PREINSTALL_PKG_MISSING
+    if [ -f /usr/share/xbits-preinstall-selftest/marker.txt ]; then
+      cat /usr/share/xbits-preinstall-selftest/marker.txt
+    else
+      echo PREINSTALL_MARKER_MISSING
+    fi
     echo "=== disk ==="
     lsblk -b -o NAME,SIZE,TYPE,PTTYPE,PARTTYPENAME,FSTYPE,MOUNTPOINTS
   ' > "$EVIDENCE" 2>&1 || die "证据采集失败（SSH 命令返回非零）；详见 $EVIDENCE"
@@ -479,6 +515,8 @@ RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n
   || RESOLV_LINE=""
 DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DNS_LINE=""
 ID_LINE=$(awk '/=== id ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ID_LINE=""
+PREINSTALL_LINES=$(awk '/=== preinstall package ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
+  || PREINSTALL_LINES=""
 DISK_LINES=$(awk '/=== disk ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DISK_LINES=""
 
 NETPLAN="no"
@@ -516,6 +554,9 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
   printf 'ssh_login: %s\n' "$SSH_OK"
   printf 'login_user: root\n'
   printf 'ssh_login_id: %s\n' "${ID_LINE:-unknown}"
+  printf 'preinstall_package: %s\n' "$(printf '%s' "$PREINSTALL_LINES" | head -1)"
+  printf 'ebpf_selftest: pass\n'
+  printf 'ebpf_selftest_markers: FEATURE_PROBE_OK,PROG_LOAD_OK,XDP_ATTACH_OK,XDP_DETACH_OK,XDP_NATIVE_VETH_OK,EBPF_SELFTEST_OK\n'
   printf 'ssh_host_fingerprint: %s\n' "$SSH_FP"
   printf 'failed_units: %s\n' "${FAILED_LIST:-none}"
   printf 'listen_ports: %s\n' "${PORTS:-none}"
@@ -542,6 +583,15 @@ if [[ $SNAPD_STATE == "SNAPD_PRESENT" ]]; then
 fi
 if ! printf '%s' "$ID_LINE" | grep -qE '^uid=0\(root\)'; then
   die "SSH 登录用户不是 root（uid=0）: ${ID_LINE:-unknown}"
+fi
+if printf '%s' "$PREINSTALL_LINES" | grep -q 'PREINSTALL_.*MISSING'; then
+  die "合成预装包未安装或标记文件缺失: $(printf '%s' "$PREINSTALL_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s' "$PREINSTALL_LINES" | grep -qE 'xbits-preinstall-selftest .* install ok installed'; then
+  die "合成预装包状态不是 install ok installed: $(printf '%s' "$PREINSTALL_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s' "$PREINSTALL_LINES" | grep -qx 'xbits-preinstall-channel-ok'; then
+  die "预装包标记文件内容不符: $(printf '%s' "$PREINSTALL_LINES" | tr '\n' ' ')"
 fi
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"

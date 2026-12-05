@@ -142,6 +142,32 @@ for artifact in vmlinuz initrd filesystem.squashfs installer-layer.squashfs disk
   [[ -s "$TMP_DIR/$artifact" ]] || die "ISO 缺少或内容为空: $artifact"
 done
 
+# 预装 deb 通道：有 deb 时校验 SHA256SUMS 与包格式；无 deb 时为空输入。
+PREINSTALL_TMP="$TMP_DIR/preinstall"
+PREINSTALL_FOUND="no"
+if xorriso -osirrox on -indev "$ISO_PATH" -find /xbits/preinstall -type f 2>/dev/null \
+  | grep -q '/xbits/preinstall/'; then
+  PREINSTALL_FOUND="yes"
+fi
+if [[ $PREINSTALL_FOUND == "yes" ]]; then
+  xorriso -osirrox on -indev "$ISO_PATH" -extract /xbits/preinstall "$PREINSTALL_TMP" \
+    >/dev/null 2>&1 || die "无法从 ISO 提取预装 deb 目录"
+  [[ -f "$PREINSTALL_TMP/SHA256SUMS" ]] || die "预装目录缺少 SHA256SUMS"
+  PREINSTALL_COUNT=0
+  while read -r want_sum want_name; do
+    [[ -n $want_sum && -n $want_name ]] || continue
+    deb_file="$PREINSTALL_TMP/$want_name"
+    [[ -f $deb_file ]] || die "预装列表中的 deb 缺失: $want_name"
+    actual_sum=$(sha256sum "$deb_file" | awk '{ print $1 }')
+    [[ $actual_sum == "$want_sum" ]] || die "预装 deb 校验和不匹配: $want_name"
+    dpkg-deb --info "$deb_file" >/dev/null 2>&1 || die "预装 deb 格式非法: $want_name"
+    PREINSTALL_COUNT=$((PREINSTALL_COUNT + 1))
+  done < "$PREINSTALL_TMP/SHA256SUMS"
+  printf '预装 deb: %s 个（SHA256 与 dpkg-deb 格式校验通过）\n' "$PREINSTALL_COUNT"
+else
+  printf '预装 deb: 无（空输入）\n'
+fi
+
 KERNEL_BYTES=$(stat -c %s "$TMP_DIR/vmlinuz")
 if (( KERNEL_BYTES < 1048576 )); then
   die "内核镜像异常偏小: $KERNEL_BYTES 字节"
@@ -174,6 +200,20 @@ printf 'SSH host key: 目标系统层未包含任何 host key\n'
 if grep -qE '(^|/)etc/xbits/root-password-hash' "$TMP_DIR/squashfs.list"; then
   die "目标系统层包含 root 口令哈希（应只存在于安装器层）"
 fi
+
+# eBPF/XDP 自测对象必须随目标系统交付，且为 eBPF ELF；bpftool 必须存在。
+if ! grep -qE '(^|/)usr/lib/xbits/selftest/xdp_min\.o$' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层缺少 eBPF 自测对象 /usr/lib/xbits/selftest/xdp_min.o"
+fi
+SELFTEST_MAGIC=$(unsquashfs -cat "$TMP_DIR/filesystem.squashfs" usr/lib/xbits/selftest/xdp_min.o \
+  | head -c 4 | od -An -tx1 | tr -d ' \n') || die "无法读取 eBPF 自测对象"
+if [[ $SELFTEST_MAGIC != "7f454c46" ]]; then
+  die "eBPF 自测对象不是 ELF 文件（magic=$SELFTEST_MAGIC）"
+fi
+if ! grep -qE '(^|/)usr/(sbin|bin)/bpftool$' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层缺少 bpftool（eBPF/XDP 自测依赖）"
+fi
+printf 'eBPF 自测: xdp_min.o 为 ELF，bpftool 已随目标层交付\n'
 
 unsquashfs -cat "$TMP_DIR/filesystem.squashfs" etc/os-release > "$TMP_DIR/os-release" \
   || die "squashfs 中无法读取 etc/os-release"

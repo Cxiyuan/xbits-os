@@ -371,6 +371,17 @@ log "分层断言通过：目标系统 rootfs 无 snapd/禁用组件"
 [[ -x "$ROOTFS/usr/lib/systemd/systemd-networkd" || -x "$ROOTFS/lib/systemd/systemd-networkd" ]] \
   || die "目标层缺少 systemd-networkd（netplan 静态配置无法应用）"
 [[ -f "$ROOTFS/usr/sbin/sshd" ]] || die "目标层缺少 openssh-server（base-packages 配置错误）"
+[[ -x "$ROOTFS/usr/sbin/bpftool" || -x "$ROOTFS/usr/bin/bpftool" ]] \
+  || die "目标层缺少 bpftool（base-packages 配置错误，eBPF/XDP 自测依赖）"
+
+# eBPF/XDP 最小自测对象：构建期 clang 编译，装进目标 /usr/lib/xbits/selftest/。
+SELFTEST_SRC="$PROJECT_DIR/selftest/xdp_min.c"
+[[ -f $SELFTEST_SRC ]] || die "缺少 XDP 自测源码: $SELFTEST_SRC"
+SELFTEST_OBJ="$OUT_DIR/xdp_min.o"
+bash "$SCRIPT_DIR/build-ebpf-selftest.sh" --source "$SELFTEST_SRC" --output "$SELFTEST_OBJ"
+install -d -m 0755 "$ROOTFS/usr/lib/xbits/selftest"
+install -m 0644 "$SELFTEST_OBJ" "$ROOTFS/usr/lib/xbits/selftest/xdp_min.o"
+log "eBPF 自测对象已安装: /usr/lib/xbits/selftest/xdp_min.o"
 
 # 清理构建机 DNS，保证目标系统镜像不写入构建环境网络配置。
 printf '%s\n' '# 网络配置由安装器写入（netplan 静态地址）；基线镜像不写入构建机的 DNS。' \
@@ -381,6 +392,30 @@ cp -a "$KERNEL_IMAGE" "$ISOROOT/casper/vmlinuz"
 cp -a "$INITRD_IMAGE" "$ISOROOT/casper/initrd"
 cp -a "$INSTALLER_SQUASHFS" "$ISOROOT/casper/$ISO_LAYERFS_PATH"
 printf '%s (%s) %s\n' "$ISO_PRODUCT" "$(date -u +%Y-%m-%d)" "$UBUNTU_ARCH" > "$ISOROOT/.disk/info"
+
+# 预装 deb 通道：把 build/preinstall/*.deb 复制进 ISO 并生成 SHA256SUMS。
+# 空输入是正常情形（不创建目录）；deb 体积计入 ISO 1.5GiB 预算。
+PREINSTALL_SRC_DIR="$PROJECT_DIR/preinstall"
+PREINSTALL_ISO_DIR="$ISOROOT/xbits/preinstall"
+PREINSTALL_COUNT=0
+PREINSTALL_BYTES=0
+if compgen -G "$PREINSTALL_SRC_DIR/*.deb" >/dev/null; then
+  mapfile -t PREINSTALL_DEBS < <(find "$PREINSTALL_SRC_DIR" -maxdepth 1 -type f -name '*.deb' | sort)
+  mkdir -p "$PREINSTALL_ISO_DIR"
+  : > "$PREINSTALL_ISO_DIR/SHA256SUMS"
+  for deb in "${PREINSTALL_DEBS[@]}"; do
+    dpkg-deb --info "$deb" >/dev/null 2>&1 || die "预装 deb 格式非法: $deb"
+    deb_name=${deb##*/}
+    cp -- "$deb" "$PREINSTALL_ISO_DIR/$deb_name"
+    ( cd "$PREINSTALL_ISO_DIR" && sha256sum "$deb_name" >> SHA256SUMS )
+    PREINSTALL_BYTES=$(( PREINSTALL_BYTES + $(stat -c %s "$deb") ))
+    PREINSTALL_COUNT=$(( PREINSTALL_COUNT + 1 ))
+  done
+  sort -k2 -o "$PREINSTALL_ISO_DIR/SHA256SUMS" "$PREINSTALL_ISO_DIR/SHA256SUMS"
+  log "预装 deb: $PREINSTALL_COUNT 个，共 $PREINSTALL_BYTES 字节（计入 ISO 体积）"
+else
+  log "预装 deb: 未提供（空输入，跳过）"
+fi
 
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
 mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
@@ -473,6 +508,8 @@ printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
   printf 'installed_packages: %s\n' "$(wc -l < "$OUT_DIR/package-manifest.txt")"
   printf 'target_squashfs_bytes: %s\n' "$(stat -c %s "$ISOROOT/casper/filesystem.squashfs")"
   printf 'installer_layer_bytes: %s\n' "$INSTALLER_BYTES"
+  printf 'preinstall_debs: %s\n' "$PREINSTALL_COUNT"
+  printf 'preinstall_bytes: %s\n' "$PREINSTALL_BYTES"
 } > "$OUT_DIR/iso-size.txt"
 
 BUILD_END=$(date -u +%s)

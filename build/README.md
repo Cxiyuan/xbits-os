@@ -27,9 +27,12 @@ build/
 │   ├── installer.sh                 自研最小安装器（行式问答 / 配置盘，GPT+ESP+LVM+ext4+GRUB）
 │   ├── xbits-installer.service      live 启动单元：在 ttyS0 运行安装器
 │   └── target-forbidden.txt         目标层禁用组件清单（构建期与产物期共用，AUD-5）
+├── preinstall/                      下游预装 deb 放置目录（*.deb 不入库，构建时打进 ISO）
+├── selftest/                        eBPF/XDP 自测：xdp_min.c 与目标侧 ebpf-selftest.sh
 └── scripts/
     ├── build-iso.sh                 构建入口：debootstrap -> 裁剪 -> 分层 squashfs -> UEFI ISO -> 校验
     ├── build-installer-layer.sh     构建 live/安装器增量层（overlayfs，目标系统不被修改）
+    ├── build-ebpf-selftest.sh       用 clang -target bpf 编译最小 XDP 对象
     ├── verify-target-clean.sh       目标层禁用组件校验（构建期与产物期共用，AUD-5）
     ├── qemu-boot-smoke.sh           QEMU UEFI 引导冒烟（FP-18，无 KVM 时 TCG 降级）
     ├── qemu-install-login.sh        QEMU 安装 + 首次登录验证（FP-19）
@@ -77,6 +80,15 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
   Secret `ROOT_PASSWORD`，构建期用 `openssl passwd -6 -stdin` 生成 SHA-512 crypt 哈希，
   **仅哈希**写入安装器层 `/etc/xbits/root-password-hash`（0400 root），ISO 内无明文。
   所有设备共用同一 root 口令（已知风险，部署后应立即修改）。
+- 预装 deb 通道：下游把 deb 放到 `build/preinstall/`（不提交；`*.deb` 已忽略），构建期复制到
+  ISO 的 `/xbits/preinstall/` 并生成 `SHA256SUMS`；安装器在目标 chroot 内对全部 deb 一次性
+  `dpkg -i` 离线安装，**依赖缺失即显式失败**（不使用 `--force-depends`、不跳过）。
+  deb 体积计入 ISO 1.5GiB 预算；CI 会用合成测试 deb 验证整条通道。
+- eBPF/XDP 自测：目标层预装 `bpftool`，构建期用 clang 编译 `build/selftest/xdp_min.c` 并安装到
+  `/usr/lib/xbits/selftest/xdp_min.o`；CI 安装后执行 `bpftool feature probe kernel`、
+  `bpftool prog load`、lo 上挂载/卸载 XDP（loopback 无 native XDP 钩子，使用 generic/skb 模式），
+  并用临时 veth 对验证 native XDP 驱动路径。该自测只验证内核能力，不含下游抓包程序；
+  下游抓包程序的运行态验证不在本项目范围（由下游团队以预装 deb 自行交付与验证）。
 - 校验（构建期 + 产物期共用同一份 `target-forbidden.txt`，AUD-5）：
   - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；并断言目标层含
     netplan 与 sshd（安装后系统可用前提）。
@@ -101,13 +113,15 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
 
 1. `config-check`：软件包/服务/监听端口/内核模块清单格式与一致性、内核能力清单完整性、脚本与
    工作流的禁用模式扫描（含负向自检）、ShellCheck（含 `build/config/installer.sh`）。
-2. `build-iso`：上游可用性检查 -> 安装目标发行版 debootstrap/密钥环 -> 构建 -> 校验 -> 上传 artifact。
+2. `build-iso`：生成合成测试 deb（仅 CI）-> 上游可用性检查 -> debootstrap/密钥环 ->
+   构建（含预装 deb 打包、clang 编译 XDP 自测对象）-> 校验 -> 上传 artifact。
 3. `qemu-smoke`（FP-18）：QEMU UEFI 引导 ISO，串口必须出现自研安装器启动证据。
 4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`，仅磁盘/静态 IP）无人值守安装 ->
    从磁盘引导 -> 以 **root** 做串口控制台登录（双向串口 + python3 交互，断言 uid=0）与 SSH
    首次登录（`accept-new` 记录指纹，断言 uid=0）双重验证；校验 LVM ext4 根、ESP 512MiB、
    仅监听 TCP 22 且无 UDP、无 snapd、静态 IP/路由/DNS、host key 唯一性与权限、grub root、
-   dm-mod 可用性。
+   dm-mod 可用性；并验证合成预装 deb 已安装（标记文件 + `dpkg` 状态）以及 eBPF/XDP 自测
+   （`bpftool feature probe`、`bpftool prog load`、lo generic XDP 挂载/卸载、veth native XDP）。
 
 构建产物（artifact `os-base-iso-<sha>`）：
 
