@@ -321,6 +321,7 @@ FAILED_LIST=$(awk '/=== failed units ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" \
   | grep -E '\.(service|socket|mount|timer)') || FAILED_LIST=""
 PORTS=$(awk '/=== listen sockets ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" \
   | awk '{print $4}' | sed 's#.*:##' | sort -un | tr '\n' ' ')
+PORTS=${PORTS% }
 SNAPD_STATE=$(grep -oE 'SNAPD_(PRESENT|ABSENT)' "$EVIDENCE" | head -1) || SNAPD_STATE=""
 ROOT_LINE=$(awk '/=== root fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ROOT_LINE=""
 ESP_LINE=$(awk '/=== boot efi fs ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ESP_LINE=""
@@ -365,10 +366,10 @@ fi
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"
 fi
-if ! printf '%s\n' "$PORTS" | grep -qE '^22$'; then
+if ! printf '%s\n' $PORTS | grep -qx '22'; then
   die "目标系统未监听 22（SSH 未就绪）；实际: ${PORTS:-none}"
 fi
-NON_22=$(printf '%s\n' "$PORTS" | grep -vE '^22$' | grep -v '^$') || NON_22=""
+NON_22=$(printf '%s\n' $PORTS | grep -vx '22' | grep -v '^$') || NON_22=""
 if [[ -n $NON_22 ]]; then
   die "目标系统监听了非 22 端口: $(printf '%s' "$NON_22" | tr '\n' ' ')"
 fi
