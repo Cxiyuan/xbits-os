@@ -29,6 +29,11 @@ path /usr/bin/snap             # snap CLI
 path /usr/bin/snapctl          # snap 控制工具
 path /lib/udev/snappy-app-dev  # snap 设备热插拔 udev 规则
 
+# --- cloud-init（AUD-7：目标系统不依赖 cloud-init；安装配置由自研安装器完成） ---
+pkg  cloud-init                # 元数据驱动的初始化框架，本底座不使用
+path /etc/cloud                # cloud-init 配置目录
+path /var/lib/cloud            # cloud-init 状态与实例数据
+
 # --- 桌面与图形环境（底座无图形界面） ---
 pkg  ubuntu-desktop
 pkg  ubuntu-desktop-minimal

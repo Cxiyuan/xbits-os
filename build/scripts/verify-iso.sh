@@ -164,6 +164,12 @@ if ! grep -q "boot/config-$KERNEL_VERSION" "$TMP_DIR/squashfs.list"; then
   die "squashfs 缺少内核配置 boot/config-$KERNEL_VERSION"
 fi
 
+# P1：镜像内不得存在 SSH host key（私钥/公钥），否则所有实例共享同一私钥。
+if grep -qE '(^|/)etc/ssh/ssh_host_' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层包含 SSH host key（镜像私钥泄露风险）: $(grep -E '(^|/)etc/ssh/ssh_host_' "$TMP_DIR/squashfs.list" | head -3)"
+fi
+printf 'SSH host key: 目标系统层未包含任何 host key\n'
+
 unsquashfs -cat "$TMP_DIR/filesystem.squashfs" etc/os-release > "$TMP_DIR/os-release" \
   || die "squashfs 中无法读取 etc/os-release"
 if ! grep -q "VERSION_ID=\"$UBUNTU_RELEASE\"" "$TMP_DIR/os-release"; then
@@ -200,7 +206,12 @@ done
 if grep -qE '^c' "$TMP_DIR/installer.list"; then
   die "安装器层存在字符设备（可能是 overlay whiteout），增量层不可信"
 fi
-printf '安装器层: 自研安装器脚本与 systemd 单元齐全\n'
+# AUD-7：安装器层同样不得包含 snap 生态/cloud-init 路径（防止 live 豁免外溢）。
+if grep -qE '/(snap|var/lib/snapd|etc/snap|usr/lib/snapd)(/|$)|/usr/bin/snap(c|ctl)?$|/(etc/cloud|var/lib/cloud)(/|$)|/usr/bin/cloud-init$|/usr/lib/python3/dist-packages/cloudinit(/|$)' \
+  "$TMP_DIR/installer.list"; then
+  die "安装器层包含 snap 生态/cloud-init 组件（应为纯自研安装器层）"
+fi
+printf '安装器层: 自研安装器脚本与 systemd 单元齐全，无 snap/cloud-init 组件\n'
 
 log "对 ISO 内内核配置复验能力基线"
 # 本阶段只复验符号：模块文件存在性已在 rootfs 阶段（verify-kernel-capabilities.sh --root）

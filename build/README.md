@@ -1,9 +1,9 @@
-# Xbits OS Base（Phase 1：操作系统底座 + 基础设施层）
+# Xbits OS Base（Phase 2：操作系统底座 + 基础设施层 + 自研安装器）
 
 安全产品系统底座：基于 Ubuntu 26.04 LTS（resolute）x64 的最小化基础镜像，只提供操作系统与
 基础设施能力（eBPF/XDP、veth、网络命名空间、抓包/镜像、后端对接）。业务软件不在本仓库范围。
 
-当前阶段交付（对应 FP-01 / FP-02 / FP-13 的 Phase 1 部分）：
+当前阶段交付（对应 FP-01 / FP-02 / FP-13 与 Phase 2 的 FP-08 / FP-18 / FP-19）：
 
 1. 机器可读的裁剪清单（软件包、默认服务、监听端口、内核模块）与内核能力保留基线（`build/config/`）。
 2. GitHub Actions 自动构建可校验的基础 ISO，含体积门禁与完整性校验。
@@ -66,7 +66,8 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
   5. GPT 分区：p1 ESP 512MiB(FAT32, esp 标志) + p2 LVM(8e00)；
   6. `pvcreate/vgcreate/lvcreate`，`mkfs.vfat -F32` ESP、`mkfs.ext4` 根；
   7. `unsquashfs -f -d /target /cdrom/casper/filesystem.squashfs`（离线，无外网依赖）；
-  8. 写 fstab(UUID)、netplan 静态配置、hostname/hosts、管理员账号（sudo）、启用 ssh；
+  8. 写 fstab(UUID)、netplan 静态配置（MAC 匹配）、hostname/hosts、管理员账号（sudo）、启用 ssh；
+     镜像不含任何 SSH host key，安装时在 chroot 内 `ssh-keygen -A` 为每个实例生成唯一 host key；
   9. chroot 内重建 initramfs（`dm-mod` + `MODULES=most`）并 `grub-install --target=x86_64-efi
      --no-nvram`，复制 `\EFI\BOOT\BOOTX64.EFI` 兜底，`grub-mkconfig`，屏蔽仅 live 使用的
      casper 单元，卸载后重启。
@@ -97,8 +98,10 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
    工作流的禁用模式扫描（含负向自检）、ShellCheck（含 `build/config/installer.sh`）。
 2. `build-iso`：上游可用性检查 -> 安装目标发行版 debootstrap/密钥环 -> 构建 -> 校验 -> 上传 artifact。
 3. `qemu-smoke`（FP-18）：QEMU UEFI 引导 ISO，串口必须出现自研安装器启动证据。
-4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`）无人值守安装 -> 从磁盘引导 -> SSH
-   首次登录并校验根为 LVM ext4、仅监听 22、无 snapd、静态 IP 生效等。
+4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`）无人值守安装 -> 从磁盘引导 ->
+   串口控制台登录（双向串口 + python3 交互）与 SSH 首次登录双重验证；校验 LVM ext4 根、
+   ESP 512MiB、仅监听 TCP 22 且无 UDP、无 snapd、静态 IP/路由/DNS、host key 唯一性与权限、
+   grub root、initramfs 含 dm-mod。
 
 构建产物（artifact `os-base-iso-<sha>`）：
 
