@@ -707,7 +707,7 @@ check_preinstall_and_selftest() {
     fi
   done
   if ! grep -qF 'symlink_to_nonfile' "$negative_files_script"; then
-    fail "negative-preinstall-files-test.sh 缺少“链接目标非预装文件”用例"
+    fail "negative-preinstall-files-test.sh 缺少链接目标非预装文件用例"
   fi
 
   for needle in 'preinstall-deps' '集合与 SHA256SUMS' 'MANIFEST.txt' \
