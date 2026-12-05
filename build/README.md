@@ -61,17 +61,22 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
 - 安装器交互（`installer.sh`，9 步，全部显式校验、失败即停）：
   1. 配置盘（卷标 `XBITSINSTALL`，内含 `install.conf`）存在则无人值守读取，否则行式问答；
   2. 列出磁盘并选择目标盘（交互模式需输入 `yes` 二次确认，整盘重建）；
-  3. 主机名 / 管理员用户名 / 密码（交互时两次输入核对）；
+  3. 主机名（默认 `xbits-os`；配置盘可省略）；
   4. 静态网络：IP/CIDR、网关、DNS（netplan 以网卡 MAC 匹配，避免设备枚举顺序变化导致网卡名漂移）；
   5. GPT 分区：p1 ESP 512MiB(FAT32, esp 标志) + p2 LVM(8e00)；
   6. `pvcreate/vgcreate/lvcreate`，`mkfs.vfat -F32` ESP、`mkfs.ext4` 根；
   7. `unsquashfs -f -d /target /cdrom/casper/filesystem.squashfs`（离线，无外网依赖）；
-  8. 写 fstab(UUID)、netplan 静态配置（MAC 匹配）、hostname/hosts、管理员账号（sudo）、启用 ssh；
+  8. 写 fstab(UUID)、netplan 静态配置（MAC 匹配）、hostname/hosts；设置内置 **root** 口令
+     （来自安装器层哈希，`chpasswd -e`），启用 root 控制台 + SSH 密码登录与 `ssh.service`；
      镜像不含任何 SSH host key，安装时在 chroot 内 `ssh-keygen -A` 为每个实例生成唯一 host key；
   9. chroot 内重建 initramfs（`dm-mod` + `MODULES=most`）并 `grub-install --target=x86_64-efi
      --no-nvram`，复制 `\EFI\BOOT\BOOTX64.EFI` 兜底，`grub-mkconfig`，屏蔽仅 live 使用的
      casper 单元，卸载后重启。
 - 离线：安装过程只使用 ISO/安装介质内的 squashfs 与 live 层工具，不访问公网 apt 源。
+- 账号与口令：安装时**不询问用户名/密码**，系统只有内置 **root**；root 口令来自 GitHub CI
+  Secret `ROOT_PASSWORD`，构建期用 `openssl passwd -6 -stdin` 生成 SHA-512 crypt 哈希，
+  **仅哈希**写入安装器层 `/etc/xbits/root-password-hash`（0400 root），ISO 内无明文。
+  所有设备共用同一 root 口令（已知风险，部署后应立即修改）。
 - 校验（构建期 + 产物期共用同一份 `target-forbidden.txt`，AUD-5）：
   - 构建期：`build-iso.sh` 对目标 rootfs 执行 `verify-target-clean.sh --root`；并断言目标层含
     netplan 与 sshd（安装后系统可用前提）。
@@ -98,10 +103,11 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
    工作流的禁用模式扫描（含负向自检）、ShellCheck（含 `build/config/installer.sh`）。
 2. `build-iso`：上游可用性检查 -> 安装目标发行版 debootstrap/密钥环 -> 构建 -> 校验 -> 上传 artifact。
 3. `qemu-smoke`（FP-18）：QEMU UEFI 引导 ISO，串口必须出现自研安装器启动证据。
-4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`）无人值守安装 -> 从磁盘引导 ->
-   串口控制台登录（双向串口 + python3 交互）与 SSH 首次登录双重验证；校验 LVM ext4 根、
-   ESP 512MiB、仅监听 TCP 22 且无 UDP、无 snapd、静态 IP/路由/DNS、host key 唯一性与权限、
-   grub root、initramfs 含 dm-mod。
+4. `qemu-install-login`（FP-19）：配置盘（`XBITSINSTALL`，仅磁盘/静态 IP）无人值守安装 ->
+   从磁盘引导 -> 以 **root** 做串口控制台登录（双向串口 + python3 交互，断言 uid=0）与 SSH
+   首次登录（`accept-new` 记录指纹，断言 uid=0）双重验证；校验 LVM ext4 根、ESP 512MiB、
+   仅监听 TCP 22 且无 UDP、无 snapd、静态 IP/路由/DNS、host key 唯一性与权限、grub root、
+   dm-mod 可用性。
 
 构建产物（artifact `os-base-iso-<sha>`）：
 

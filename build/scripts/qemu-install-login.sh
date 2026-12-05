@@ -25,6 +25,8 @@ TIMEOUT=5400
 
 # 配置盘卷标：installer.sh 的 CONF_LABEL 必须与之相同（check-config.sh 校验一致性）。
 CONF_LABEL="XBITSINSTALL"
+# 内置 root 口令来自 CI Secret（与构建期同一值）；为空即失败，禁止默认口令。
+ROOT_PW="${ROOT_PASSWORD:-}"
 # 固定网卡 MAC：安装阶段与安装后引导阶段必须一致，安装器按 MAC 写 netplan；
 # 不固定时 QEMU 每次进程启动随机生成 MAC，安装后系统将匹配不到网卡。
 NIC_MAC="52:54:00:12:34:56"
@@ -76,10 +78,16 @@ done
 [[ -n $ISO_PATH && -n $OUT_DIR ]] || { usage; die "--iso 与 --out-dir 必填"; }
 [[ -f $ISO_PATH ]] || die "ISO 不存在: $ISO_PATH"
 [[ $TIMEOUT =~ ^[0-9]+$ ]] || die "非法超时: $TIMEOUT"
+[[ -n $ROOT_PW ]] || die "ROOT_PASSWORD 未设置（CI Secret 缺失），拒绝运行"
+case $ROOT_PW in
+  *$'\n'*|*$'\r'*)
+    die "ROOT_PASSWORD 含换行/回车，拒绝使用"
+    ;;
+esac
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd -- "$OUT_DIR" && pwd)
 
-for cmd in qemu-system-x86_64 qemu-img sshpass openssl mkfs.ext4 python3 ssh-keygen; do
+for cmd in qemu-system-x86_64 qemu-img sshpass mkfs.ext4 python3 ssh-keygen; do
   command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
 done
 
@@ -119,18 +127,13 @@ qemu-img create -f qcow2 "$DISK" 20G >/dev/null
 # 用 ext4 而不是 vfat：FAT 卷标上限 11 字符，无法容纳 XBITSINSTALL；
 # ext4 卷标上限 16 字符，blkid -L 同样可查。mkfs.ext4 -d 直接填充目录，
 # 无需 root 挂载即可生成镜像。
-PW_PLAIN=$(openssl rand -hex 10)   # 20 位十六进制，避免配置解析与 shell 元字符问题
-[[ -n $PW_PLAIN ]] || die "口令生成失败"
-
+# 配置盘只含磁盘/静态网络；root 口令来自安装器层哈希，配置盘不含任何账密明文。
 CFG_DIR="$OUT_DIR/install-config"
 rm -rf "$CFG_DIR"
 mkdir -p "$CFG_DIR"
 cat > "$CFG_DIR/install.conf" <<EOF
-# Xbits 安装器无人值守配置（仅存在于临时 VM，不进仓库与 ISO）
+# Xbits 安装器无人值守配置（仅存在于临时 VM，不进仓库与 ISO；不含账密）
 disk=/dev/vda
-hostname=xbits-ci
-username=xbits
-password=$PW_PLAIN
 ip=$STATIC_IP
 gateway=$STATIC_GW
 dns=$STATIC_DNS
@@ -267,7 +270,7 @@ trap 'stop_qemu' EXIT
 log "控制台登录：等待串口并交互（超时 ${CONSOLE_TIMEOUT}s）"
 CONSOLE_OK="no"
 CONSOLE_RC=0
-python3 - "$LOGIN_SOCK" "$LOGIN_LOG" "xbits" "$PW_PLAIN" "$CONSOLE_TIMEOUT" <<'PY' || CONSOLE_RC=$?
+python3 - "$LOGIN_SOCK" "$LOGIN_LOG" "root" "$ROOT_PW" "$CONSOLE_TIMEOUT" <<'PY' || CONSOLE_RC=$?
 import re
 import select
 import socket
@@ -354,7 +357,7 @@ with open(log_path, "ab", buffering=0) as logf:
 
 with open(log_path, "rb") as f:
     text = f.read().decode("utf-8", "replace")
-ok = ("XBITS_CONSOLE_LOGIN_OK" in text and re.search(r"uid=\d+\([^)]*\)", text) is not None)
+ok = ("XBITS_CONSOLE_LOGIN_OK" in text and re.search(r"uid=0\(root\)", text) is not None)
 sys.exit(0 if ok else 4)
 PY
 
@@ -364,7 +367,7 @@ if [[ $CONSOLE_RC -ne 0 ]]; then
   die "串口控制台登录失败（rc=$CONSOLE_RC，accel=$ACCEL）；详见 $LOGIN_LOG"
 fi
 CONSOLE_OK="yes"
-log "控制台登录成功（用户名/密码交互 + id 校验）"
+log "控制台登录成功（root + uid=0）"
 
 # --- SSH 首次登录（accept-new，记录指纹） ---
 SSH_OK="no"
@@ -372,10 +375,10 @@ for _ in $(seq 1 60); do
   if ! kill -0 "$QEMU_PID" 2>/dev/null; then
     break
   fi
-  if sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
+  if sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
       -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
       -o ConnectTimeout=10 -o PreferredAuthentications=password \
-      "xbits@127.0.0.1" 'echo LOGIN_OK' 2>/dev/null | grep -q LOGIN_OK; then
+      "root@127.0.0.1" 'echo LOGIN_OK' 2>/dev/null | grep -q LOGIN_OK; then
     SSH_OK="yes"
     break
   fi
@@ -393,10 +396,10 @@ SSH_FP=$(ssh-keygen -lf "$KNOWN_HOSTS" 2>/dev/null | head -1 | awk '{print $2}')
   || SSH_FP=""
 [[ -n $SSH_FP ]] || die "未能从 known_hosts 读取 SSH host key 指纹"
 
-sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
+sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
   -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN_HOSTS" \
   -o PreferredAuthentications=password \
-  "xbits@127.0.0.1" '
+  "root@127.0.0.1" '
     echo "=== failed units ==="
     systemctl --failed --no-pager --plain
     echo "=== listen sockets ==="
@@ -445,8 +448,8 @@ sshpass -p "$PW_PLAIN" ssh -p "$SSH_PORT" \
     getent hosts example.com || echo DNS_RESOLVE_FAIL
     echo "=== hostname ==="
     cat /etc/hostname
-    echo "=== groups ==="
-    id -nG
+    echo "=== id ==="
+    id
     echo "=== disk ==="
     lsblk -b -o NAME,SIZE,TYPE,PTTYPE,PARTTYPENAME,FSTYPE,MOUNTPOINTS
   ' > "$EVIDENCE" 2>&1 || die "证据采集失败（SSH 命令返回非零）；详见 $EVIDENCE"
@@ -475,6 +478,7 @@ BOOT_LINES=$(awk '/=== boot files ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || B
 RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n' ' ') \
   || RESOLV_LINE=""
 DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DNS_LINE=""
+ID_LINE=$(awk '/=== id ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ID_LINE=""
 DISK_LINES=$(awk '/=== disk ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DISK_LINES=""
 
 NETPLAN="no"
@@ -510,6 +514,8 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
 {
   printf 'console_login: %s\n' "$CONSOLE_OK"
   printf 'ssh_login: %s\n' "$SSH_OK"
+  printf 'login_user: root\n'
+  printf 'ssh_login_id: %s\n' "${ID_LINE:-unknown}"
   printf 'ssh_host_fingerprint: %s\n' "$SSH_FP"
   printf 'failed_units: %s\n' "${FAILED_LIST:-none}"
   printf 'listen_ports: %s\n' "${PORTS:-none}"
@@ -533,6 +539,9 @@ DEFAULT_ROUTE=$(grep -m1 '^default ' <<< "$ROUTE_LINE") || DEFAULT_ROUTE=""
 
 if [[ $SNAPD_STATE == "SNAPD_PRESENT" ]]; then
   die "安装后目标系统存在 snapd，违反 FP-01（分层豁免外溢）"
+fi
+if ! printf '%s' "$ID_LINE" | grep -qE '^uid=0\(root\)'; then
+  die "SSH 登录用户不是 root（uid=0）: ${ID_LINE:-unknown}"
 fi
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"

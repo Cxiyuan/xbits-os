@@ -84,6 +84,9 @@ jobs:
     needs: config-check
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # 内置 root 口令：构建期仅生成 SHA-512 crypt 哈希放进安装器层，ISO 内无明文。
+      ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -133,7 +136,7 @@ jobs:
           set -o pipefail
           mkdir -p "$GITHUB_WORKSPACE/out"
           df -h /
-          sudo bash build/scripts/build-iso.sh \
+          sudo ROOT_PASSWORD="$ROOT_PASSWORD" bash build/scripts/build-iso.sh \
             --work-dir "$RUNNER_TEMP/os-base-build" \
             --out-dir "$GITHUB_WORKSPACE/out" 2>&1 \
             | tee "$GITHUB_WORKSPACE/out/build-iso.log"
@@ -249,6 +252,9 @@ jobs:
     needs: build-iso
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      # 与构建期同一 Secret：安装后用 root 做控制台/SSH 登录验证。
+      ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -279,7 +285,7 @@ jobs:
           mkdir -p out/qemu-install
           iso=$(ls out/*.iso | head -1)
           echo "ISO: $iso"
-          sudo bash build/scripts/qemu-install-login.sh \
+          sudo ROOT_PASSWORD="$ROOT_PASSWORD" bash build/scripts/qemu-install-login.sh \
             --iso "$iso" --out-dir out/qemu-install --timeout 4800 2>&1 \
             | tee out/qemu-install/install-login.log
 

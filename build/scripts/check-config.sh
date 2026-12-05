@@ -396,6 +396,7 @@ check_installer_layer() {
   local unit="$CONFIG_DIR/xbits-installer.service"
   local forbidden="$CONFIG_DIR/target-forbidden.txt"
   local layerfs cmdline base_pkgs=() inst_pkgs=() pkg item overlap present
+  local layer_script="" root_pw_env_count=0
 
   # --- profile：分层引导参数必须与层文件名一致 ---
   layerfs=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH) || return 0
@@ -488,6 +489,52 @@ check_installer_layer() {
     fi
     if ! grep -q 'unsquashfs -f -d "\$TARGET" "\$SOURCE_SQUASHFS"' "$installer"; then
       fail "installer.sh 必须用 unsquashfs 解包目标系统（离线安装）"
+    fi
+    # 内置 root：安装时不再询问用户名/密码，不创建普通用户。
+    if grep -qE 'CFG_USERNAME|CFG_PASSWORD|ask_secret|useradd' "$installer"; then
+      fail "installer.sh 仍包含账密提问/普通用户逻辑（应改为内置 root）"
+    fi
+    if ! grep -q '^ROOT_HASH_FILE=/etc/xbits/root-password-hash$' "$installer"; then
+      fail "installer.sh 必须从 /etc/xbits/root-password-hash 读取 root 口令哈希"
+    fi
+    if ! grep -q 'chpasswd -e' "$installer"; then
+      fail "installer.sh 必须用 chpasswd -e 设置 root 口令（哈希）"
+    fi
+    for needle in 'PermitRootLogin yes' 'PasswordAuthentication yes'; do
+      if ! grep -qF "$needle" "$installer"; then
+        fail "installer.sh 的 sshd 配置缺少 '$needle'（root 允许密码登录）"
+      fi
+    done
+  fi
+  # 构建期注入 root 口令哈希（仅哈希进入安装器层）。
+  layer_script="$SCRIPT_DIR/build-installer-layer.sh"
+  if [[ ! -f $layer_script ]]; then
+    fail "缺少安装器层构建脚本: $layer_script"
+  else
+    for needle in 'ROOT_PASSWORD' '/etc/xbits/root-password-hash' 'openssl passwd -6'; do
+      if ! grep -qF "$needle" "$layer_script"; then
+        fail "build-installer-layer.sh 缺少 root 口令哈希处理: '$needle'"
+      fi
+    done
+  fi
+  if ! grep -qF 'ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}' \
+    "$REPO_DIR/.github/workflows/os-base-iso.yml"; then
+    fail "工作流缺少 ROOT_PASSWORD Secret 注入（build-iso / qemu-install-login）"
+  fi
+  root_pw_env_count=$(grep -cF 'ROOT_PASSWORD: ${{ secrets.ROOT_PASSWORD }}' \
+    "$REPO_DIR/.github/workflows/os-base-iso.yml")
+  if (( root_pw_env_count < 2 )); then
+    fail "工作流必须在 build-iso 与 qemu-install-login 两个 job 注入 ROOT_PASSWORD（当前 $root_pw_env_count 处）"
+  fi
+  if [[ -f "$SCRIPT_DIR/qemu-install-login.sh" ]]; then
+    if ! grep -q 'root@127.0.0.1' "$SCRIPT_DIR/qemu-install-login.sh"; then
+      fail "qemu-install-login.sh 必须以 root 身份做登录验证"
+    fi
+    if ! grep -qF 'uid=0' "$SCRIPT_DIR/qemu-install-login.sh"; then
+      fail "qemu-install-login.sh 必须断言登录 uid=0(root)"
+    fi
+    if grep -qE '^(username|password)=' "$SCRIPT_DIR/qemu-install-login.sh"; then
+      fail "qemu-install-login.sh 的配置盘仍写入账密字段（应只含 disk/静态 IP）"
     fi
   fi
   if [[ -f $unit ]]; then

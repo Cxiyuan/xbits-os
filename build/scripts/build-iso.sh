@@ -99,6 +99,15 @@ ISO_LAYERFS_PATH=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH)
 SQUASHFS_COMP=$(profile_get "$PROFILE_FILE" SQUASHFS_COMP)
 SQUASHFS_LEVEL=$(profile_get "$PROFILE_FILE" SQUASHFS_LEVEL)
 
+# 内置 root 口令来自 CI Secret；为空即失败，禁止任何默认口令兜底。
+ROOT_PASSWORD_VALUE="${ROOT_PASSWORD:-}"
+[[ -n $ROOT_PASSWORD_VALUE ]] || die "ROOT_PASSWORD 未设置（CI Secret 缺失），拒绝构建"
+case $ROOT_PASSWORD_VALUE in
+  *$'\n'*|*$'\r'*)
+    die "ROOT_PASSWORD 含换行/回车，拒绝使用"
+    ;;
+esac
+
 [[ -f /usr/share/debootstrap/scripts/$UBUNTU_CODENAME ]] || die \
   "本机 debootstrap 缺少 $UBUNTU_CODENAME 脚本；需先安装目标发行版提供的 debootstrap（见 CI 工作流）"
 [[ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ]] || die \
@@ -334,7 +343,7 @@ cleanup
 # live/安装器层：以已收敛的目标系统 rootfs 作为 overlay lowerdir，只把
 # 自研安装器脚本与分区/LVM/GRUB 工具打进独立 squashfs。
 log "构建 live/安装器层（自研安装器，仅存在于 live 层）"
-bash "$SCRIPT_DIR/build-installer-layer.sh" \
+ROOT_PASSWORD="$ROOT_PASSWORD_VALUE" bash "$SCRIPT_DIR/build-installer-layer.sh" \
   --root "$ROOTFS" \
   --work "$WORK_DIR/installer-layer" \
   --out-dir "$OUT_DIR" \
@@ -349,6 +358,10 @@ INSTALLER_SQUASHFS="$OUT_DIR/$ISO_LAYERFS_PATH"
 # 及其它禁用组件。清单与产物期共用同一份 target-forbidden.txt（AUD-5）。
 bash "$SCRIPT_DIR/verify-target-clean.sh" --root "$ROOTFS" --list "$CONFIG_DIR/target-forbidden.txt"
 log "分层断言通过：目标系统 rootfs 无 snapd/禁用组件"
+
+# root 口令哈希只允许存在于 live/安装器层，不能进入目标系统（否则每个实例共用同一哈希文件）。
+[[ ! -e "$ROOTFS/etc/xbits/root-password-hash" ]] \
+  || die "目标 rootfs 混入 root 口令哈希（应只存在于安装器层）"
 
 # 目标系统安装后需要 netplan 配置静态网络：安装器会写 /etc/netplan，
 # 因此目标层必须存在 netplan.io（base-packages 已含），且 netplan 的默认渲染器

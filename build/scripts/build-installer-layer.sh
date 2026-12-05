@@ -96,7 +96,7 @@ if (( EUID != 0 )); then
   die "需要 root 权限执行（mount/chroot），请在 CI 中通过 sudo 运行"
 fi
 
-for cmd in mount umount chroot mksquashfs stat awk sed sort find; do
+for cmd in mount umount chroot mksquashfs stat awk sed sort find openssl; do
   command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
 done
 
@@ -184,6 +184,25 @@ for cmd in unsquashfs parted pvcreate vgcreate lvcreate mkfs.vfat mkfs.ext4 \
   fi
 done
 
+# 内置 root 口令：只把 SHA-512 crypt 哈希放进安装器层（0400 root），
+# 明文来自 CI Secret，绝不写入 ISO/日志/目标层。
+ROOT_PASSWORD_VALUE="${ROOT_PASSWORD:-}"
+[[ -n $ROOT_PASSWORD_VALUE ]] || die "ROOT_PASSWORD 未设置（CI Secret 缺失），拒绝构建"
+case $ROOT_PASSWORD_VALUE in
+  *$'\n'*|*$'\r'*)
+    die "ROOT_PASSWORD 含换行/回车，拒绝使用"
+    ;;
+esac
+ROOT_PASSWORD_HASH=$(printf '%s' "$ROOT_PASSWORD_VALUE" | openssl passwd -6 -stdin) \
+  || die "生成 root 密码哈希失败"
+[[ $ROOT_PASSWORD_HASH == \$6\$* ]] \
+  || die "root 密码哈希格式非法（应为 SHA-512 crypt \$6\$...）"
+install -d -m 0755 "$MERGED/etc/xbits"
+( umask 077; printf '%s\n' "$ROOT_PASSWORD_HASH" > "$MERGED/etc/xbits/root-password-hash" )
+chmod 0400 "$MERGED/etc/xbits/root-password-hash"
+chown 0:0 "$MERGED/etc/xbits/root-password-hash"
+log "已写入 root 口令哈希到安装器层（/etc/xbits/root-password-hash，0400 root）"
+
 # 把自研安装器脚本与 systemd 单元装进 live 层（只存在于 upperdir）。
 log "安装自研安装器脚本与 systemd 单元"
 install -d "$MERGED/usr/lib/xbits"
@@ -227,6 +246,7 @@ LAYER_BYTES=$(stat -c %s "$LAYER_SQUASHFS")
   printf 'installer_layer_bytes: %s\n' "$LAYER_BYTES"
   printf 'installer_layer_mib: %s\n' "$(( LAYER_BYTES / 1048576 ))"
   printf 'installer_entry: /usr/lib/xbits/installer.sh (ttyS0 via xbits-installer.service)\n'
+  printf 'root_password: sha512-crypt hash only (/etc/xbits/root-password-hash, 0400 root)\n'
 } > "$REPORT"
 
 log "完成：$LAYER_SQUASHFS（$(( LAYER_BYTES / 1048576 )) MiB）"
