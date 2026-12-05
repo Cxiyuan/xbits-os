@@ -48,11 +48,17 @@ done
 command -v clang >/dev/null 2>&1 || die "缺少 clang（构建机需要 clang/llvm 与 linux-libc-dev）"
 command -v file >/dev/null 2>&1 || die "缺少 file 命令"
 
+# clang -target bpf 不带多架构 include 路径；linux/types.h 需要 asm/types.h，
+# 该头位于 /usr/include/<arch>-linux-gnu（由 linux-libc-dev 提供）。
+ARCH_INCLUDE="/usr/include/$(uname -m)-linux-gnu"
+[[ -d $ARCH_INCLUDE ]] || die "缺少 arch 头目录: $ARCH_INCLUDE（需要 linux-libc-dev）"
+
 mkdir -p "$(dirname -- "$OUTPUT")"
 rm -f "$OUTPUT"
 # -target bpf：生成 eBPF ELF；-D__TARGET_ARCH_x86：内核 UAPI 头所需。
 clang -O2 -g -Wall -Werror \
   -target bpf -D__TARGET_ARCH_x86 \
+  -I "$ARCH_INCLUDE" \
   -c "$SOURCE" -o "$OUTPUT" \
   || die "clang 编译 XDP 对象失败: $SOURCE"
 [[ -s $OUTPUT ]] || die "XDP 对象为空: $OUTPUT"
