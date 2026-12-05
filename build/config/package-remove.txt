@@ -40,7 +40,6 @@ fakeroot
 libc6-dev
 linux-headers-generic
 libbpf-dev
-bpftool
 gdb
 strace
 ltrace

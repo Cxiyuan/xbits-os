@@ -391,7 +391,7 @@ install_preinstall_debs() {
     chroot "$TARGET" dpkg --audit >&2 || :
     rm -f "$TARGET/usr/sbin/policy-rc.d"
     rm -rf "$TARGET$stage"
-    fail "预装 deb 安装失败：依赖缺失或包冲突（未使用 --force-depends，未跳过）"
+    fail "预装 deb 安装失败：依赖缺失或包冲突（不使用依赖强制选项，不跳过）"
   fi
   printf '%s\n' "$out"
   rm -f "$TARGET/usr/sbin/policy-rc.d"
