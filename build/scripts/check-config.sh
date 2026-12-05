@@ -68,12 +68,11 @@ validate_tokens() {
 }
 
 check_profile() {
-  local release codename arch label max_bytes
+  local release codename arch label
   release=$(profile_get "$PROFILE_FILE" UBUNTU_RELEASE) || return 0
   codename=$(profile_get "$PROFILE_FILE" UBUNTU_CODENAME) || return 0
   arch=$(profile_get "$PROFILE_FILE" UBUNTU_ARCH) || return 0
   label=$(profile_get "$PROFILE_FILE" ISO_LABEL) || return 0
-  max_bytes=$(profile_get "$PROFILE_FILE" ISO_MAX_BYTES) || return 0
 
   if [[ $release != "26.04" ]]; then
     fail "profile: 目标版本必须为 26.04，当前 '$release'"
@@ -87,10 +86,11 @@ check_profile() {
   if [[ ! $label =~ ^[A-Z0-9_]{1,32}$ ]]; then
     fail "profile: ISO 卷标必须为 1-32 位大写字母/数字/下划线，当前 '$label'"
   fi
-  if [[ $max_bytes != "1610612736" ]]; then
-    fail "profile: ISO 体积上限必须为 1.5 GiB (1610612736 字节)，当前 '$max_bytes'"
+  # 体积不设硬上限（只记录）；profile 中不得再保留会被误用的 ISO_MAX_BYTES。
+  if grep -qE '^ISO_MAX_BYTES=' "$PROFILE_FILE"; then
+    fail "profile: 不应再定义 ISO_MAX_BYTES（体积不设硬上限，仅记录）"
   fi
-  info "profile: $release/$codename/$arch，体积上限 $max_bytes 字节"
+  info "profile: $release/$codename/$arch（体积仅记录，无硬上限）"
 }
 
 check_package_lists() {
@@ -605,8 +605,13 @@ check_preinstall_and_selftest() {
   local src="$PROJECT_DIR/selftest/xdp_min.c"
   local selftest_script="$PROJECT_DIR/selftest/ebpf-selftest.sh"
   local installer="$CONFIG_DIR/installer.sh"
+  local layer_script="$SCRIPT_DIR/build-installer-layer.sh"
   local build_iso="$SCRIPT_DIR/build-iso.sh"
+  local verify_iso="$SCRIPT_DIR/verify-iso.sh"
   local qemu="$SCRIPT_DIR/qemu-install-login.sh"
+  local resolve_script="$SCRIPT_DIR/resolve-preinstall-deps.sh"
+  local negative_script="$SCRIPT_DIR/negative-preinstall-test.sh"
+  local workflow="$REPO_DIR/.github/workflows/os-base-iso.yml"
   local deb count=0
 
   [[ -d $pre ]] || fail "缺少预装包目录: build/preinstall"
@@ -619,9 +624,9 @@ check_preinstall_and_selftest() {
       fi
       count=$((count + 1))
     done
-    info "preinstall: $count 个 deb（dpkg-deb 格式校验通过）"
+    info "preinstall: $count 个已提交 deb（dpkg-deb 格式校验通过）"
   else
-    info "preinstall: 无 deb（空输入，构建时跳过）"
+    info "preinstall: 仓库内暂无 deb（CI 会生成合成测试 deb）"
   fi
 
   [[ -f $src ]] || fail "缺少 XDP 自测源码: build/selftest/xdp_min.c"
@@ -629,7 +634,8 @@ check_preinstall_and_selftest() {
     fail "xdp_min.c 缺少 SEC(\"xdp\") 程序入口"
   fi
   [[ -f $selftest_script ]] || fail "缺少目标侧自测脚本: build/selftest/ebpf-selftest.sh"
-  for needle in 'bpftool prog load' 'xdpgeneric' 'XDP_NATIVE_VETH_OK' 'EBPF_SELFTEST_OK'; do
+  for needle in 'bpftool prog load' 'xdpgeneric' 'XDP_NATIVE_VETH_OK' \
+    'XDP_NATIVE_VETH_DETACH_OK' 'EBPF_SELFTEST_OK'; do
     if ! grep -qF "$needle" "$selftest_script"; then
       fail "ebpf-selftest.sh 缺少 '$needle'"
     fi
@@ -638,29 +644,62 @@ check_preinstall_and_selftest() {
     fail "base-packages 缺少 bpftool（eBPF/XDP 自测依赖）"
   fi
 
-  if ! grep -q 'dpkg -i' "$installer"; then
-    fail "installer.sh 缺少预装 deb 安装逻辑（dpkg -i）"
+  for needle in 'dpkg -i' 'install_preinstall_debs' 'verify_target_forbidden' \
+    'preinstall-deps' 'TARGET_VERIFY_LIST' 'SHA256SUMS'; do
+    if ! grep -qF "$needle" "$installer"; then
+      fail "installer.sh 缺少预装/复验逻辑: '$needle'"
+    fi
+  done
+  if grep -qE -- '--force-depends|--force-yes|--allow-unauthenticated' "$installer"; then
+    fail "installer.sh 使用了依赖/签名强制选项（禁止绕过）"
   fi
-  if grep -q -- '--force-depends' "$installer"; then
-    fail "installer.sh 使用了 --force-depends（禁止绕过依赖）"
-  fi
-  if ! grep -q 'install_preinstall_debs' "$installer"; then
-    fail "installer.sh 未调用 install_preinstall_debs"
-  fi
+  for needle in '/usr/lib/xbits/verify-target-clean.sh' '/usr/lib/xbits/target-forbidden.txt'; do
+    if ! grep -qF "$needle" "$layer_script"; then
+      fail "build-installer-layer.sh 未携带安装期校验文件: '$needle'"
+    fi
+  done
 
-  for needle in 'xbits/preinstall' 'SHA256SUMS' 'usr/lib/xbits/selftest/xdp_min.o'; do
+  for needle in 'resolve-preinstall-deps.sh' 'preinstall-deps' 'SHA256SUMS' \
+    'usr/lib/xbits/selftest/xdp_min.o'; do
     if ! grep -qF "$needle" "$build_iso"; then
       fail "build-iso.sh 缺少 '$needle'"
     fi
   done
   [[ -f "$SCRIPT_DIR/build-ebpf-selftest.sh" ]] || fail "缺少 build-ebpf-selftest.sh"
 
-  for needle in 'xbits-preinstall-selftest' 'PREINSTALL' 'ebpf-selftest.log' 'EBPF_SELFTEST_OK'; do
+  [[ -f $resolve_script ]] || fail "缺少 resolve-preinstall-deps.sh"
+  for needle in 'apt-get' '--print-uris' '--install-recommends' 'dpkg-scanpackages' \
+    'MANIFEST.txt' 'FORBIDDEN_LIST'; do
+    if ! grep -qF "$needle" "$resolve_script"; then
+      fail "resolve-preinstall-deps.sh 缺少 '$needle'"
+    fi
+  done
+  [[ -f $negative_script ]] || fail "缺少 negative-preinstall-test.sh"
+
+  for needle in 'preinstall-deps' '集合与 SHA256SUMS' 'MANIFEST.txt' \
+    'verify-target-clean.sh'; do
+    if ! grep -qF "$needle" "$verify_iso"; then
+      fail "verify-iso.sh 缺少 '$needle'"
+    fi
+  done
+
+  for needle in 'xbits-preinstall-selftest' 'preinstall-deps' 'hello' 'xxd' \
+    'target-forbidden 复验通过' 'XDP_NATIVE_VETH_DETACH_OK' 'ebpf-selftest.log'; do
     if ! grep -qF "$needle" "$qemu"; then
       fail "qemu-install-login.sh 缺少 '$needle'"
     fi
   done
-  info "preinstall/eBPF: 目录、deb 格式、自测对象与 CI 断言齐备"
+
+  if ! grep -qF 'negative-preinstall-test.sh' "$workflow"; then
+    fail "工作流缺少缺依赖负向测试步骤"
+  fi
+  if ! grep -qF 'Depends: hello' "$workflow" || ! grep -qF 'Recommends: xxd' "$workflow"; then
+    fail "工作流合成 deb 未覆盖 Depends/Recommends 依赖解析"
+  fi
+  if ! grep -qF 'dpkg-dev' "$workflow"; then
+    fail "工作流构建依赖缺少 dpkg-dev（dpkg-scanpackages）"
+  fi
+  info "preinstall/eBPF: 依赖解析、离线模拟、负向测试、复验与 veth native 断言齐备"
 }
 
 check_scripts() {

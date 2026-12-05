@@ -22,6 +22,9 @@ VG_NAME="vg_xbits"
 LV_NAME="lv_root"
 # 内置 root 口令哈希由构建期写入安装器层（0400 root），本文件只读取哈希，不存明文。
 ROOT_HASH_FILE=/etc/xbits/root-password-hash
+# 安装期禁用组件复验：脚本与清单随安装器层交付，只用于写盘后校验，不进入目标系统运行态。
+TARGET_VERIFY_SCRIPT=/usr/lib/xbits/verify-target-clean.sh
+TARGET_VERIFY_LIST=/usr/lib/xbits/target-forbidden.txt
 
 LOG_FILE=/var/log/xbits-installer.log
 mkdir -p /var/log
@@ -364,26 +367,73 @@ EOF
 }
 
 install_preinstall_debs() {
-  # 预装 deb 通道：ISO 内 /cdrom/xbits/preinstall/*.deb 一次性离线安装。
-  # 空输入（没有 deb）是正常情形；任何安装/依赖失败都必须显式中止。
-  local src=/cdrom/xbits/preinstall
+  # 预装 deb 通道：ISO 内 /cdrom/xbits/preinstall（下游）与
+  # /cdrom/xbits/preinstall-deps（构建期自动补齐的依赖）一次性离线安装。
+  # 空输入（目录不存在/无 deb）是正常情形；读取失败、清单不一致、依赖失败都必须中止。
   local stage=/var/tmp/xbits-preinstall
+  local -a dirs=(/cdrom/xbits/preinstall /cdrom/xbits/preinstall-deps)
   local -a debs=()
-  mapfile -t debs < <(find "$src" -maxdepth 1 -type f -name '*.deb' -print 2>/dev/null | sort)
-  if (( ${#debs[@]} == 0 )); then
+  local -a all_debs=()
+  local dir listing="" rc=0 deb name version sum actual listed=0
+  local manifest manifest_names="" actual_names=""
+
+  # AUD-P3-02：区分“空输入”与“读取目录失败”。
+  for dir in "${dirs[@]}"; do
+    debs=()
+    if [[ ! -e $dir ]]; then
+      log "预装池不存在（空输入）: $dir"
+      continue
+    fi
+    [[ -d $dir ]] || fail "预装路径不是目录: $dir"
+    rc=0
+    listing=$(find "$dir" -maxdepth 1 -type f -name '*.deb' -print 2>&1) || rc=$?
+    if (( rc != 0 )); then
+      printf '%s\n' "$listing" >&2
+      fail "读取预装 deb 目录失败（find rc=$rc）: $dir"
+    fi
+    mapfile -t debs < <(printf '%s\n' "$listing" | sed '/^$/d' | sort)
+    if (( ${#debs[@]} == 0 )); then
+      log "预装池为空（空输入）: $dir"
+      continue
+    fi
+
+    # AUD-P3-03：安装前复核 SHA256SUMS（逐项哈希 + 清单/实际集合一致）。
+    manifest="$dir/SHA256SUMS"
+    [[ -f $manifest ]] || fail "预装目录缺少 SHA256SUMS: $manifest"
+    listed=0
+    while read -r sum name; do
+      [[ -n ${sum:-} && -n ${name:-} ]] || continue
+      deb="$dir/$name"
+      [[ -f $deb ]] || fail "SHA256SUMS 列出的 deb 缺失: $name"
+      actual=$(sha256sum "$deb" | awk '{ print $1 }')
+      [[ $actual == "$sum" ]] || fail "预装 deb 校验和不匹配: $name"
+      listed=$((listed + 1))
+    done < "$manifest"
+    (( listed == ${#debs[@]} )) \
+      || fail "预装 deb 数量(${#debs[@]})与 SHA256SUMS 条目($listed)不一致: $dir"
+    manifest_names=$(awk 'NF >= 2 { print $2 }' "$manifest" | sort)
+    actual_names=$(printf '%s\n' "${debs[@]##*/}" | sort)
+    [[ $manifest_names == "$actual_names" ]] \
+      || fail "预装 deb 集合与 SHA256SUMS 不一致（存在未列入清单的 deb）: $dir"
+    log "预装池清单校验通过: $dir（$listed 个，哈希与集合一致）"
+    all_debs+=("${debs[@]}")
+  done
+
+  if (( ${#all_debs[@]} == 0 )); then
     log "未提供预装 deb（空输入，跳过）"
     return 0
   fi
-  log "安装预装 deb：${#debs[@]} 个（离线，一次性 dpkg -i）"
+  log "安装预装 deb：${#all_debs[@]} 个（下游 + 自动补齐依赖，一次性 dpkg -i）"
 
   rm -rf "$TARGET$stage"
   mkdir -p "$TARGET$stage"
-  cp -- "${debs[@]}" "$TARGET$stage/"
+  cp -- "${all_debs[@]}" "$TARGET$stage/"
   # chroot 内阻止维护脚本启动服务（标准 chroot 做法；不改变依赖检查语义）。
   printf '#!/bin/sh\nexit 101\n' > "$TARGET/usr/sbin/policy-rc.d"
   chmod 0755 "$TARGET/usr/sbin/policy-rc.d"
 
-  local out="" rc=0 deb name version
+  local out=""
+  rc=0
   out=$(chroot "$TARGET" /bin/sh -c "dpkg -i $stage/*.deb" 2>&1) || rc=$?
   if (( rc != 0 )); then
     printf '%s\n' "$out" >&2
@@ -397,7 +447,7 @@ install_preinstall_debs() {
   rm -f "$TARGET/usr/sbin/policy-rc.d"
 
   # 记录并断言每个 deb 都已正确安装（防止“装了但未配置”的假成功）。
-  for deb in "${debs[@]}"; do
+  for deb in "${all_debs[@]}"; do
     name=$(dpkg-deb -f "$deb" Package) || fail "无法读取预装包名: $deb"
     version=$(dpkg-deb -f "$deb" Version) || fail "无法读取预装包版本: $deb"
     if ! chroot "$TARGET" dpkg-query -W -f='${Status}' "$name" 2>/dev/null \
@@ -407,7 +457,18 @@ install_preinstall_debs() {
     log "预装包已安装: $name $version"
   done
   rm -rf "$TARGET$stage"
-  log "预装 deb 安装完成（${#debs[@]} 个，全部已配置）"
+  log "预装 deb 安装完成（${#all_debs[@]} 个，全部已配置）"
+}
+
+verify_target_forbidden() {
+  # AUD-P3-05：预装 deb 安装后再做一次 target-forbidden 包/路径复验。
+  # 只使用禁用清单检查，不套用监听端口策略（下游抓包程序可自行监听端口）。
+  log "复验目标系统禁用组件（target-forbidden，不检查监听端口）"
+  [[ -f $TARGET_VERIFY_SCRIPT ]] || fail "缺少安装期校验脚本: $TARGET_VERIFY_SCRIPT"
+  [[ -f $TARGET_VERIFY_LIST ]] || fail "缺少安装期禁用清单: $TARGET_VERIFY_LIST"
+  bash "$TARGET_VERIFY_SCRIPT" --root "$TARGET" --list "$TARGET_VERIFY_LIST" \
+    || fail "目标系统含禁用组件（可能由预装 deb 引入），安装中止"
+  log "target-forbidden 复验通过"
 }
 
 enable_ssh() {
@@ -620,6 +681,7 @@ main() {
   write_netplan
   write_identity
   install_preinstall_debs
+  verify_target_forbidden
   enable_ssh
   disable_live_only_units
   setup_lvm_initramfs

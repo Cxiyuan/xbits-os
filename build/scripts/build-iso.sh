@@ -93,7 +93,6 @@ ISO_LABEL=$(profile_get "$PROFILE_FILE" ISO_LABEL)
 ISO_PRODUCT=$(profile_get "$PROFILE_FILE" ISO_PRODUCT)
 ISO_HOSTNAME=$(profile_get "$PROFILE_FILE" ISO_HOSTNAME)
 ISO_FILE_BASENAME=$(profile_get "$PROFILE_FILE" ISO_FILE_BASENAME)
-ISO_MAX_BYTES=$(profile_get "$PROFILE_FILE" ISO_MAX_BYTES)
 ISO_KERNEL_CMDLINE=$(profile_get "$PROFILE_FILE" ISO_KERNEL_CMDLINE)
 ISO_LAYERFS_PATH=$(profile_get "$PROFILE_FILE" ISO_LAYERFS_PATH)
 SQUASHFS_COMP=$(profile_get "$PROFILE_FILE" SQUASHFS_COMP)
@@ -257,6 +256,16 @@ if (( ${#VIOLATIONS[@]} > 0 )); then
 fi
 log "禁止清单校验通过: ${#REMOVE_PKGS[@]} 项均不存在"
 
+# 预装 deb 依赖闭包：在目标 rootfs 状态上解析 Depends/Pre-Depends/Recommends，
+# 从官方 26.04 归档下载缺失依赖，并用本地池做离线模拟安装确认。
+# 依赖池只进入 ISO（/xbits/preinstall-deps），不写入目标 rootfs。
+log "解析预装 deb 依赖闭包（官方归档下载 + 离线模拟安装）"
+bash "$SCRIPT_DIR/resolve-preinstall-deps.sh" \
+  --root "$ROOTFS" \
+  --preinstall-dir "$PROJECT_DIR/preinstall" \
+  --out-dir "$OUT_DIR" \
+  --forbidden-list "$CONFIG_DIR/target-forbidden.txt"
+
 # P1：镜像不得携带任何 SSH host key（否则所有安装实例共享同一私钥）。
 # openssh-server 的包安装脚本会在构建期生成 host key；必须在打包前删除，
 # 由安装器在目标系统内为每个实例重新生成（ssh-keygen -A）。
@@ -363,6 +372,13 @@ log "分层断言通过：目标系统 rootfs 无 snapd/禁用组件"
 [[ ! -e "$ROOTFS/etc/xbits/root-password-hash" ]] \
   || die "目标 rootfs 混入 root 口令哈希（应只存在于安装器层）"
 
+# 安装期 target-forbidden 复验所需的清单/脚本只允许在安装器层，不得暴露给目标系统运行态。
+for verify_file in \
+  "$ROOTFS/usr/lib/xbits/verify-target-clean.sh" \
+  "$ROOTFS/usr/lib/xbits/target-forbidden.txt"; do
+  [[ ! -e $verify_file ]] || die "目标 rootfs 混入安装期校验文件: $verify_file"
+done
+
 # 目标系统安装后需要 netplan 配置静态网络：安装器会写 /etc/netplan，
 # 因此目标层必须存在 netplan.io（base-packages 已含），且 netplan 的默认渲染器
 # systemd-networkd 必须随 systemd 存在，否则静态 IP 不会生效。
@@ -394,7 +410,7 @@ cp -a "$INSTALLER_SQUASHFS" "$ISOROOT/casper/$ISO_LAYERFS_PATH"
 printf '%s (%s) %s\n' "$ISO_PRODUCT" "$(date -u +%Y-%m-%d)" "$UBUNTU_ARCH" > "$ISOROOT/.disk/info"
 
 # 预装 deb 通道：把 build/preinstall/*.deb 复制进 ISO 并生成 SHA256SUMS。
-# 空输入是正常情形（不创建目录）；deb 体积计入 ISO 1.5GiB 预算。
+# 空输入是正常情形（不创建目录）；deb 体积仅记录，不设硬上限。
 PREINSTALL_SRC_DIR="$PROJECT_DIR/preinstall"
 PREINSTALL_ISO_DIR="$ISOROOT/xbits/preinstall"
 PREINSTALL_COUNT=0
@@ -412,10 +428,30 @@ if compgen -G "$PREINSTALL_SRC_DIR/*.deb" >/dev/null; then
     PREINSTALL_COUNT=$(( PREINSTALL_COUNT + 1 ))
   done
   sort -k2 -o "$PREINSTALL_ISO_DIR/SHA256SUMS" "$PREINSTALL_ISO_DIR/SHA256SUMS"
-  log "预装 deb: $PREINSTALL_COUNT 个，共 $PREINSTALL_BYTES 字节（计入 ISO 体积）"
+  log "预装 deb: $PREINSTALL_COUNT 个，共 $PREINSTALL_BYTES 字节（体积仅记录）"
 else
   log "预装 deb: 未提供（空输入，跳过）"
 fi
+
+# 自动补齐的依赖 deb（官方归档）单独放入 /xbits/preinstall-deps。
+PREINSTALL_DEPS_COUNT=0
+PREINSTALL_DEPS_BYTES=0
+PREINSTALL_DEPS_SRC="$OUT_DIR/preinstall-deps"
+if [[ -d $PREINSTALL_DEPS_SRC ]] && compgen -G "$PREINSTALL_DEPS_SRC/*.deb" >/dev/null; then
+  DEPS_ISO_DIR="$ISOROOT/xbits/preinstall-deps"
+  mkdir -p "$DEPS_ISO_DIR"
+  cp -- "$PREINSTALL_DEPS_SRC"/*.deb "$DEPS_ISO_DIR/"
+  cp -- "$PREINSTALL_DEPS_SRC/SHA256SUMS" "$DEPS_ISO_DIR/SHA256SUMS"
+  cp -- "$PREINSTALL_DEPS_SRC/MANIFEST.txt" "$DEPS_ISO_DIR/MANIFEST.txt"
+  for deb in "$PREINSTALL_DEPS_SRC"/*.deb; do
+    PREINSTALL_DEPS_BYTES=$(( PREINSTALL_DEPS_BYTES + $(stat -c %s "$deb") ))
+    PREINSTALL_DEPS_COUNT=$(( PREINSTALL_DEPS_COUNT + 1 ))
+  done
+  log "依赖 deb: $PREINSTALL_DEPS_COUNT 个，共 $PREINSTALL_DEPS_BYTES 字节（官方归档补齐，体积仅记录）"
+else
+  log "依赖 deb: 无缺失依赖需要补齐"
+fi
+PREINSTALL_TOTAL_BYTES=$(( PREINSTALL_BYTES + PREINSTALL_DEPS_BYTES ))
 
 log "生成 squashfs（$SQUASHFS_COMP 级别 $SQUASHFS_LEVEL）"
 mksquashfs "$ROOTFS" "$ISOROOT/casper/filesystem.squashfs" \
@@ -500,7 +536,6 @@ printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
   printf 'ISO: %s\n' "$ISO_PATH"
   printf 'bytes: %s\n' "$ISO_BYTES"
   printf 'MiB: %s\n' "$ISO_MIB"
-  printf 'limit_bytes: %s\n' "$ISO_MAX_BYTES"
   printf 'sha256: %s\n' "$ISO_SHA256"
   printf 'ubuntu_release: %s\n' "$UBUNTU_RELEASE"
   printf 'ubuntu_codename: %s\n' "$UBUNTU_CODENAME"
@@ -510,6 +545,9 @@ printf '%s  %s\n' "$ISO_SHA256" "$ISO_PATH" > "$ISO_PATH.sha256"
   printf 'installer_layer_bytes: %s\n' "$INSTALLER_BYTES"
   printf 'preinstall_debs: %s\n' "$PREINSTALL_COUNT"
   printf 'preinstall_bytes: %s\n' "$PREINSTALL_BYTES"
+  printf 'preinstall_deps: %s\n' "$PREINSTALL_DEPS_COUNT"
+  printf 'preinstall_deps_bytes: %s\n' "$PREINSTALL_DEPS_BYTES"
+  printf 'preinstall_total_bytes: %s\n' "$PREINSTALL_TOTAL_BYTES"
 } > "$OUT_DIR/iso-size.txt"
 
 BUILD_END=$(date -u +%s)

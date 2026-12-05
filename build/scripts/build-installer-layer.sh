@@ -207,6 +207,12 @@ log "已写入 root 口令哈希到安装器层（/etc/xbits/root-password-hash�
 log "安装自研安装器脚本与 systemd 单元"
 install -d "$MERGED/usr/lib/xbits"
 install -m 0755 "$CONFIG_DIR/installer.sh" "$MERGED/usr/lib/xbits/installer.sh"
+# 安装期 target-forbidden 复验所需脚本与清单：只进入 live/安装器层，
+# 不进入目标系统运行态（目标层由 build-iso 断言不含它们）。
+install -m 0400 "$CONFIG_DIR/target-forbidden.txt" \
+  "$MERGED/usr/lib/xbits/target-forbidden.txt"
+install -m 0755 "$SCRIPT_DIR/verify-target-clean.sh" \
+  "$MERGED/usr/lib/xbits/verify-target-clean.sh"
 install -d "$MERGED/etc/systemd/system"
 install -m 0644 "$CONFIG_DIR/xbits-installer.service" \
   "$MERGED/etc/systemd/system/xbits-installer.service"

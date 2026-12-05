@@ -107,6 +107,8 @@ jobs:
           Maintainer: Xbits CI <ci@example.invalid>
           Section: misc
           Priority: optional
+          Depends: hello
+          Recommends: xxd
           Description: CI synthetic preinstall package for channel verification
           EOF
           printf 'xbits-preinstall-channel-ok\n' > "$pkgdir/usr/share/xbits-preinstall-selftest/marker.txt"
@@ -136,7 +138,8 @@ jobs:
             openssl \
             clang \
             llvm \
-            linux-libc-dev
+            linux-libc-dev \
+            dpkg-dev
 
       - name: 安装目标发行版 debootstrap 与密钥环
         # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
@@ -167,6 +170,14 @@ jobs:
             | tee "$GITHUB_WORKSPACE/out/build-iso.log"
           df -h /
 
+      - name: 负向测试：缺失依赖的预装 deb 必须安装失败
+        # 在构建好的目标 rootfs 环境里安装一个依赖不存在的合成 deb，必须显式失败；
+        # 证明安装路径不会用依赖强制/跳过掩盖缺依赖（不使用任何 force 选项）。
+        run: |
+          sudo bash build/scripts/negative-preinstall-test.sh \
+            --root "$RUNNER_TEMP/os-base-build/rootfs" \
+            --out-dir "$GITHUB_WORKSPACE/out"
+
       - name: 汇总构建结果
         if: always()
         run: |
@@ -183,6 +194,22 @@ jobs:
               echo "## live/安装器层"
               echo '```'
               cat out/installer-layer-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/preinstall-deps-report.txt ]; then
+            {
+              echo "## 预装 deb 依赖解析"
+              echo '```'
+              cat out/preinstall-deps-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/negative-preinstall-report.txt ]; then
+            {
+              echo "## 缺依赖负向测试"
+              echo '```'
+              cat out/negative-preinstall-report.txt
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
