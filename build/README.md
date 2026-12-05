@@ -62,7 +62,7 @@ PM 裁定（`design/feature-spec-os-base.md` 0.3）：FP-01 的裁剪约束只�
   1. 配置盘（卷标 `XBITSINSTALL`，内含 `install.conf`）存在则无人值守读取，否则行式问答；
   2. 列出磁盘并选择目标盘（交互模式需输入 `yes` 二次确认，整盘重建）；
   3. 主机名 / 管理员用户名 / 密码（交互时两次输入核对）；
-  4. 静态网络：IP/CIDR、网关、DNS；
+  4. 静态网络：IP/CIDR、网关、DNS（netplan 以网卡 MAC 匹配，避免设备枚举顺序变化导致网卡名漂移）；
   5. GPT 分区：p1 ESP 512MiB(FAT32, esp 标志) + p2 LVM(8e00)；
   6. `pvcreate/vgcreate/lvcreate`，`mkfs.vfat -F32` ESP、`mkfs.ext4` 根；
   7. `unsquashfs -f -d /target /cdrom/casper/filesystem.squashfs`（离线，无外网依赖）；

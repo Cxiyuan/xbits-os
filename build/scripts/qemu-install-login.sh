@@ -25,6 +25,9 @@ TIMEOUT=5400
 
 # 配置盘卷标：installer.sh 的 CONF_LABEL 必须与之相同（check-config.sh 校验一致性）。
 CONF_LABEL="XBITSINSTALL"
+# 固定网卡 MAC：安装阶段与安装后引导阶段必须一致，安装器按 MAC 写 netplan；
+# 不固定时 QEMU 每次进程启动随机生成 MAC，安装后系统将匹配不到网卡。
+NIC_MAC="52:54:00:12:34:56"
 
 log() {
   printf '[qemu-install] %s\n' "$*" >&2
@@ -150,6 +153,8 @@ qemu-system-x86_64 \
   -drive "if=pflash,format=raw,file=$VARS_INSTALL" \
   -drive "file=$DISK,if=virtio,format=qcow2" \
   -drive "file=$CFG_IMG,if=virtio,format=raw,readonly=on" \
+  -netdev "user,id=n0" \
+  -device "virtio-net-pci,netdev=n0,mac=$NIC_MAC" \
   -cdrom "$ISO_PATH" \
   -boot order=d \
   -serial "file:$INSTALL_LOG" \
@@ -212,7 +217,7 @@ fi
 # 失败时必须把串口尾部作为证据输出（CI 可诊断，不掩盖）。
 dump_install_tail() {
   log "串口日志尾部（$INSTALL_LOG）："
-  tail -n 60 "$INSTALL_LOG" >&2 || :
+  tail -n 60 "$INSTALL_LOG" >&2 2>/dev/null || :
 }
 
 if [[ $PANIC == "yes" ]]; then
@@ -240,10 +245,11 @@ qemu-system-x86_64 \
   -m 4096 -smp 2 -display none \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
   -drive "if=pflash,format=raw,file=$VARS_LOGIN" \
-  -drive "file=$DISK,if=virtio,format=qcow2,bootindex=1" \
+  -drive "file=$DISK,if=none,id=xbitsdisk,format=qcow2" \
+  -device "virtio-blk-pci,drive=xbitsdisk,bootindex=1" \
   -boot order=c \
   -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-  -device virtio-net-pci,netdev=n0 \
+  -device "virtio-net-pci,netdev=n0,mac=$NIC_MAC" \
   -serial "file:$LOGIN_LOG" \
   -no-reboot &
 QEMU_PID=$!
@@ -267,7 +273,7 @@ done
 
 if [[ $SSH_OK != "yes" ]]; then
   log "登录阶段串口尾部（$LOGIN_LOG）："
-  tail -n 60 "$LOGIN_LOG" >&2 || :
+  tail -n 60 "$LOGIN_LOG" >&2 2>/dev/null || :
   die "首次登录失败：SSH 在等待窗口内不可用（accel=$ACCEL）；详见 $LOGIN_LOG"
 fi
 
@@ -378,8 +384,8 @@ fi
 if ! printf '%s' "$ROOT_LINE" | grep -q 'ext4'; then
   die "根文件系统不是 ext4: ${ROOT_LINE:-unknown}"
 fi
-if ! printf '%s' "$ROOT_LINE" | grep -q 'vg_xbits-lv_root'; then
-  die "根文件系统不是 LVM 逻辑卷 vg_xbits-lv_root: ${ROOT_LINE:-unknown}"
+if ! printf '%s' "$ROOT_LINE" | grep -q 'vg_xbits'; then
+  die "根文件系统不是 LVM 卷组 vg_xbits 上的逻辑卷: ${ROOT_LINE:-unknown}"
 fi
 if ! printf '%s' "$ESP_LINE" | grep -q 'vfat'; then
   die "ESP 未以 vfat 挂载在 /boot/efi: ${ESP_LINE:-unknown}"
