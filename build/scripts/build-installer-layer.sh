@@ -215,6 +215,8 @@ install -m 0400 "$CONFIG_DIR/target-forbidden.txt" \
   "$MERGED/usr/lib/xbits/target-forbidden.txt"
 install -m 0755 "$SCRIPT_DIR/verify-target-clean.sh" \
   "$MERGED/usr/lib/xbits/verify-target-clean.sh"
+install -m 0755 "$SCRIPT_DIR/verify-preinstall-files.sh" \
+  "$MERGED/usr/lib/xbits/verify-preinstall-files.sh"
 install -d "$MERGED/etc/systemd/system"
 install -m 0644 "$CONFIG_DIR/xbits-installer.service" \
   "$MERGED/etc/systemd/system/xbits-installer.service"

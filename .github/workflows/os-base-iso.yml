@@ -139,7 +139,8 @@ jobs:
             clang \
             llvm \
             linux-libc-dev \
-            dpkg-dev
+            dpkg-dev \
+            gcc
 
       - name: 安装目标发行版 debootstrap 与密钥环
         # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
@@ -157,6 +158,25 @@ jobs:
           sudo apt-get "${apt_opts[@]}" update
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends debootstrap ubuntu-keyring
           test -f "/usr/share/debootstrap/scripts/$UBUNTU_CODENAME"
+
+      - name: 生成合成预装文件资产（可执行 + 最小 .so）
+        # 仅 CI 工作区生成：验证“预装文件目录 -> 目标根映射 -> 权限/链接/ldconfig”通道。
+        run: |
+          set -euo pipefail
+          base=build/preinstall-files/opt/xbits/selftest
+          mkdir -p "$base/bin" "$base/lib"
+          cp /bin/true "$base/bin/xbits-preinstall-true"
+          chmod 0755 "$base/bin/xbits-preinstall-true"
+          work=$(mktemp -d)
+          cat > "$work/selftest.c" <<'EOF'
+          int xbits_selftest(void) { return 0; }
+          EOF
+          gcc -shared -fPIC -Wl,-soname,libxbits_selftest.so.1 \
+            -o "$base/lib/libxbits_selftest.so.1.0.0" "$work/selftest.c"
+          chmod 0644 "$base/lib/libxbits_selftest.so.1.0.0"
+          ln -sfn libxbits_selftest.so.1.0.0 "$base/lib/libxbits_selftest.so.1"
+          ln -sfn libxbits_selftest.so.1 "$base/lib/libxbits_selftest.so"
+          find "$base" -type f -o -type l | sort
 
       - name: 构建并校验 ISO
         # 主日志落盘并随 artifact 上传，便于失败时定位具体步骤（run 日志会过期）。
@@ -177,6 +197,13 @@ jobs:
           sudo bash build/scripts/negative-preinstall-test.sh \
             --root "$RUNNER_TEMP/os-base-build/rootfs" \
             --out-dir "$GITHUB_WORKSPACE/out"
+
+      - name: 负向测试：预装文件哈希篡改/缺文件/多文件/链接越界必须失败
+        # 使用与安装器相同的校验器，验证安装前完整性校验确实会拒绝异常。
+        run: |
+          bash build/scripts/negative-preinstall-files-test.sh \
+            --out-dir "$GITHUB_WORKSPACE/out" \
+            --forbidden-list build/config/target-forbidden.txt
 
       - name: 汇总构建结果
         if: always()
@@ -210,6 +237,22 @@ jobs:
               echo "## 缺依赖负向测试"
               echo '```'
               cat out/negative-preinstall-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/preinstall-files-report.txt ]; then
+            {
+              echo "## 预装文件目录"
+              echo '```'
+              cat out/preinstall-files-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f out/negative-preinstall-files-report.txt ]; then
+            {
+              echo "## 预装文件校验负向测试"
+              echo '```'
+              cat out/negative-preinstall-files-report.txt
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
