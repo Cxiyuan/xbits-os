@@ -20,6 +20,8 @@ TARGET=/target
 ESP_SIZE_MIB=512
 VG_NAME="vg_xbits"
 LV_NAME="lv_root"
+# 内置 root 口令哈希由构建期写入安装器层（0400 root），本文件只读取哈希，不存明文。
+ROOT_HASH_FILE=/etc/xbits/root-password-hash
 
 LOG_FILE=/var/log/xbits-installer.log
 mkdir -p /var/log
@@ -40,26 +42,6 @@ ask() {
   fi
   read -r __reply
   [[ -n $__reply ]] || __reply=$__default
-  printf -v "$__var" '%s' "$__reply"
-}
-
-ask_secret() {
-  # ask_secret <变量名> <提示>
-  local __var=$1 __prompt=$2 __reply="" __reply2=""
-  while :; do
-    printf '%s: ' "$__prompt"
-    read -r -s __reply
-    printf '\n'
-    [[ -n $__reply ]] || { printf '密码不能为空\n'; continue; }
-    printf '再次输入确认: '
-    read -r -s __reply2
-    printf '\n'
-    if [[ $__reply != "$__reply2" ]]; then
-      printf '两次输入不一致，请重试\n'
-      continue
-    fi
-    break
-  done
   printf -v "$__var" '%s' "$__reply"
 }
 
@@ -89,7 +71,7 @@ load_config_disk() {
     fail "配置盘缺少 install.conf"
   fi
   # 解析 KEY=VALUE（只认白名单键，忽略整行注释与空行）。
-  # 不做行内 `#` 截断：口令可能含 `#`，截断会静默改错密码。
+  # 账密不在配置盘中：root 口令固定来自镜像内哈希，避免明文进入配置盘/日志。
   local line key value
   while IFS= read -r line || [[ -n $line ]]; do
     line=${line#"${line%%[![:space:]]*}"}
@@ -101,8 +83,6 @@ load_config_disk() {
     case $key in
       disk)     CFG_DISK=$value ;;
       hostname) CFG_HOSTNAME=$value ;;
-      username) CFG_USERNAME=$value ;;
-      password) CFG_PASSWORD=$value ;;
       ip)       CFG_IP=$value ;;
       gateway)  CFG_GATEWAY=$value ;;
       dns)      CFG_DNS=$value ;;
@@ -124,8 +104,6 @@ collect_interactive() {
   [[ -b $CFG_DISK ]] || fail "不是块设备: $CFG_DISK"
 
   ask CFG_HOSTNAME "主机名" "xbits-os"
-  ask CFG_USERNAME "管理员用户名" "xbits"
-  ask_secret CFG_PASSWORD "管理员密码"
 
   ask CFG_IP "静态 IP（CIDR，如 192.168.1.10/24）"
   [[ -n ${CFG_IP:-} ]] || fail "必须输入静态 IP"
@@ -133,7 +111,7 @@ collect_interactive() {
   [[ -n ${CFG_GATEWAY:-} ]] || fail "必须输入网关"
   ask CFG_DNS "DNS（如 223.5.5.5）" "223.5.5.5"
 
-  log "即将安装到 $CFG_DISK：主机名=$CFG_HOSTNAME 用户=$CFG_USERNAME IP=$CFG_IP 网关=$CFG_GATEWAY DNS=$CFG_DNS"
+  log "即将安装到 $CFG_DISK：主机名=$CFG_HOSTNAME IP=$CFG_IP 网关=$CFG_GATEWAY DNS=$CFG_DNS（root 口令来自镜像内哈希）"
   confirm "目标磁盘 $CFG_DISK 将被完全擦除（GPT 重新分区）"
 }
 
@@ -170,11 +148,12 @@ validate_config() {
     [[ $target_real != "$conf_real" ]] \
       || fail "目标磁盘与配置盘是同一设备（$CFG_DISK），拒绝继续"
   fi
-  [[ ${CFG_HOSTNAME:-} =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
-    || fail "主机名非法（小写字母/数字/连字符，首尾非连字符）: ${CFG_HOSTNAME:-<空>}"
-  [[ ${CFG_USERNAME:-} =~ ^[a-z][a-z0-9_-]*$ ]] \
-    || fail "用户名非法（小写字母开头，仅小写字母/数字/_/-）: ${CFG_USERNAME:-<空>}"
-  [[ -n ${CFG_PASSWORD:-} ]] || fail "缺少 password"
+  # 配置盘不提供主机名时使用默认值（无人值守模式不再询问）。
+  if [[ -z ${CFG_HOSTNAME:-} ]]; then
+    CFG_HOSTNAME="xbits-os"
+  fi
+  [[ $CFG_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+    || fail "主机名非法（小写字母/数字/连字符，首尾非连字符）: $CFG_HOSTNAME"
   is_cidr "${CFG_IP:-}" || fail "IP 必须为合法 IPv4 CIDR（如 192.168.1.10/24）: ${CFG_IP:-<空>}"
   is_ipv4 "${CFG_GATEWAY:-}" || fail "网关必须是合法 IPv4: ${CFG_GATEWAY:-<空>}"
   [[ -n ${CFG_DNS:-} ]] || fail "缺少 dns"
@@ -184,6 +163,13 @@ validate_config() {
     is_ipv4 "$dns_entry" || fail "DNS 必须是合法 IPv4（可用逗号分隔多个）: $dns_entry"
   done
   [[ -f $SOURCE_SQUASHFS ]] || fail "安装介质缺少目标系统镜像: $SOURCE_SQUASHFS"
+  # 内置 root 口令：只读取安装器层中的哈希；缺失/权限异常/格式非法即中止。
+  [[ -f $ROOT_HASH_FILE ]] || fail "缺少 root 口令哈希文件: $ROOT_HASH_FILE（安装器层构建错误）"
+  [[ $(stat -c '%a %U' "$ROOT_HASH_FILE") == "400 root" ]] \
+    || fail "root 口令哈希文件权限/属主非法（应为 0400 root）: $ROOT_HASH_FILE"
+  ROOT_HASH=$(cat "$ROOT_HASH_FILE") || fail "无法读取 root 口令哈希: $ROOT_HASH_FILE"
+  [[ $ROOT_HASH == \$6\$* ]] \
+    || fail "root 口令哈希格式非法（应为 SHA-512 crypt \$6\$...）"
 }
 
 # ---------------------------------------------------------------- 分区与文件系统
@@ -351,7 +337,7 @@ EOF
 }
 
 write_identity() {
-  log "设置主机名与管理员账号"
+  log "设置主机名与内置 root 账号"
   printf '%s\n' "$CFG_HOSTNAME" > "$TARGET/etc/hostname"
   cat > "$TARGET/etc/hosts" <<EOF
 127.0.0.1 localhost
@@ -359,29 +345,34 @@ write_identity() {
 ::1       localhost ip6-localhost ip6-loopback
 EOF
 
-  # 创建用户（目标层已含 sudo 组）。chroot 内执行，保证 /etc/passwd 等落在目标盘。
-  if chroot "$TARGET" id "$CFG_USERNAME" >/dev/null 2>&1; then
-    log "用户 $CFG_USERNAME 已存在，更新密码与组"
-  else
-    chroot "$TARGET" useradd -m -s /bin/bash "$CFG_USERNAME" \
-      || fail "创建用户失败: $CFG_USERNAME"
+  # 只有内置 root 账号：口令来自安装器层哈希（chpasswd -e），不创建普通用户。
+  chroot "$TARGET" id root >/dev/null 2>&1 || fail "目标系统缺少 root 账号"
+  printf 'root:%s\n' "$ROOT_HASH" | chroot "$TARGET" chpasswd -e \
+    || fail "设置 root 口令失败"
+  # 断言 root 已设置口令（passwd -S 第二列为 P，非 L/NP）。
+  chroot "$TARGET" passwd -S root | grep -qE '^root P ' \
+    || fail "root 口令未生效（仍为锁定/空口令）"
+  # 若目标系统启用 pam_securetty，则显式允许 root 在控制台 tty1/ttyS0 登录。
+  if [[ -f "$TARGET/etc/securetty" ]]; then
+    local tty
+    for tty in tty1 ttyS0; do
+      grep -qx "$tty" "$TARGET/etc/securetty" \
+        || printf '%s\n' "$tty" >> "$TARGET/etc/securetty"
+    done
   fi
-  # 无论新建还是已存在，都确保在 sudo 组（重复执行幂等）。
-  chroot "$TARGET" usermod -aG sudo "$CFG_USERNAME" \
-    || fail "把 $CFG_USERNAME 加入 sudo 组失败"
-  printf '%s:%s\n' "$CFG_USERNAME" "$CFG_PASSWORD" | chroot "$TARGET" chpasswd \
-    || fail "设置密码失败"
+  log "root 口令已设置（来自安装器层哈希，未记录明文）"
 }
 
 enable_ssh() {
   log "启用 SSH"
   # 目标层必须已安装 openssh-server；缺失说明 base-packages 配置有误。
   [[ -f "$TARGET/usr/sbin/sshd" ]] || fail "目标系统缺少 openssh-server（base-packages 配置错误）"
-  # 仅允许密钥/密码登录由安全基线 TASK-13 收紧；此处保证首次可登录。
+  # 内置 root 允许控制台与 SSH 密码登录；后续安全基线可再收紧。
   cat > "$TARGET/etc/ssh/sshd_config.d/00-xbits-installer.conf" <<'EOF'
-# 由 Xbits 安装器生成：首次登录可用密码；TASK-13 安全基线会进一步收紧。
+# 由 Xbits 安装器生成：root 允许控制台 + SSH 密码登录。
+PermitRootLogin yes
 PasswordAuthentication yes
-PermitRootLogin no
+PermitEmptyPasswords no
 EOF
   mkdir -p "$TARGET/etc/systemd/system/multi-user.target.wants"
   chroot "$TARGET" systemctl enable ssh.service \
@@ -540,8 +531,8 @@ install_grub() {
 
 # ---------------------------------------------------------------- 主流程
 main() {
-  CFG_DISK=""; CFG_HOSTNAME=""; CFG_USERNAME=""; CFG_PASSWORD=""
-  CFG_IP=""; CFG_GATEWAY=""; CFG_DNS=""; CONF_DEV=""
+  CFG_DISK=""; CFG_HOSTNAME=""; CFG_IP=""; CFG_GATEWAY=""; CFG_DNS=""; CONF_DEV=""
+  ROOT_HASH=""
 
   log "Xbits OS Base 安装器启动（$(date -u '+%Y-%m-%dT%H:%M:%SZ')）"
 
@@ -575,7 +566,7 @@ main() {
   write_fstab
 
   # AUD-8：先准备 chroot（/dev、/proc、/sys、/dev/pts），再执行需要 chroot 的步骤
-  # （systemctl enable / useradd / ssh-keygen），避免依赖“恰好可用”的环境。
+  # （systemctl enable / chpasswd / ssh-keygen），避免依赖“恰好可用”的环境。
   prepare_chroot
   # 从这里开始若失败必须卸载，故用 trap 保证清理。
   trap 'cleanup_chroot' EXIT

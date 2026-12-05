@@ -170,6 +170,11 @@ if grep -qE '(^|/)etc/ssh/ssh_host_' "$TMP_DIR/squashfs.list"; then
 fi
 printf 'SSH host key: 目标系统层未包含任何 host key\n'
 
+# root 口令哈希只允许在安装器层；目标层不得携带。
+if grep -qE '(^|/)etc/xbits/root-password-hash' "$TMP_DIR/squashfs.list"; then
+  die "目标系统层包含 root 口令哈希（应只存在于安装器层）"
+fi
+
 unsquashfs -cat "$TMP_DIR/filesystem.squashfs" etc/os-release > "$TMP_DIR/os-release" \
   || die "squashfs 中无法读取 etc/os-release"
 if ! grep -q "VERSION_ID=\"$UBUNTU_RELEASE\"" "$TMP_DIR/os-release"; then
@@ -211,7 +216,17 @@ if grep -qE '/(snap|var/lib/snapd|etc/snap|usr/lib/snapd)(/|$)|/usr/bin/snap(c|c
   "$TMP_DIR/installer.list"; then
   die "安装器层包含 snap 生态/cloud-init 组件（应为纯自研安装器层）"
 fi
+# 安装器层必须携带 root 口令哈希（0400 root），且内容只能是 SHA-512 crypt。
+if ! grep -qE '^-r-------- .*/etc/xbits/root-password-hash$' "$TMP_DIR/installer.list"; then
+  die "安装器层缺少 /etc/xbits/root-password-hash（0400 root）"
+fi
+ROOT_HASH_CONTENT=$(unsquashfs -cat "$TMP_DIR/installer-layer.squashfs" etc/xbits/root-password-hash) \
+  || die "无法读取安装器层 root 口令哈希"
+if [[ ! $ROOT_HASH_CONTENT =~ ^\$6\$[^[:space:]]+$ ]]; then
+  die "安装器层 root 口令哈希不是预期的 SHA-512 crypt 格式（必须是哈希，不得为明文）"
+fi
 printf '安装器层: 自研安装器脚本与 systemd 单元齐全，无 snap/cloud-init 组件\n'
+printf 'root 口令: 安装器层仅含 SHA-512 crypt 哈希（0400 root），目标层无哈希\n'
 
 log "对 ISO 内内核配置复验能力基线"
 # 本阶段只复验符号：模块文件存在性已在 rootfs 阶段（verify-kernel-capabilities.sh --root）
