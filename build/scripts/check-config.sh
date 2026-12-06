@@ -879,7 +879,11 @@ check_arks_channel() {
   info "arks: 预装二进制位于 opt/xbits/arks 且可执行"
 
   [[ -f $unit ]] || fail "缺少 arks 自启动服务: build/config/xbits-arks.service"
-  for needle in 'ExecStart=/bin/sh -c' "$target_path" 'ConditionPathExists=/etc/default/arks' \
+  # ExecStart 必须整行指向 /opt/xbits/arks（不接受仅注释命中路径）。
+  if ! grep -qE "^ExecStart=.*exec $target_path" "$unit"; then
+    fail "xbits-arks.service 的 ExecStart 未整行指向 $target_path"
+  fi
+  for needle in 'ConditionPathExists=/etc/default/arks' \
     'EnvironmentFile=-/etc/default/arks' 'ARKS_ARGS' 'WantedBy=multi-user.target'; do
     if ! grep -qF "$needle" "$unit"; then
       fail "xbits-arks.service 缺少 '$needle'"
