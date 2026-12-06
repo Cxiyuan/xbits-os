@@ -762,14 +762,22 @@ fi
 if ! printf '%s\n' "$ARKS_LINES" | grep -qx 'enabled'; then
   die "xbits-arks.service 未启用: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
 fi
+if printf '%s\n' "$ARKS_LINES" | grep -qE 'ARKS_ACTIVESTATE_MISSING|ARKS_RESULT_MISSING'; then
+  die "无法读取 xbits-arks.service 状态: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
+fi
+# CI 未提供 /etc/default/arks：ActiveState 必须精确为 inactive（跳过），不能是 failed/activating。
+if ! printf '%s\n' "$ARKS_LINES" | grep -qx 'inactive'; then
+  die "xbits-arks.service 未配置时应为 inactive: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
+fi
 if printf '%s\n' "$ARKS_LINES" | grep -qx 'failed'; then
   die "xbits-arks.service 处于 failed（未提供配置时应为 inactive）"
 fi
 if printf '%s\n' "$ARKS_LINES" | grep -q 'ARKS_EXECSTART_MISSING'; then
   die "无法读取 xbits-arks.service 的 ExecStart"
 fi
-if ! printf '%s\n' "$ARKS_LINES" | grep -q '/opt/xbits/arks'; then
-  die "xbits-arks.service ExecStart 未指向 /opt/xbits/arks"
+# ExecStart 必须整行指向 /opt/xbits/arks（不接受仅注释命中）。
+if ! printf '%s\n' "$ARKS_LINES" | grep -qE '^ExecStart=.*exec /opt/xbits/arks'; then
+  die "xbits-arks.service ExecStart 未整行指向 /opt/xbits/arks: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
 fi
 if ! printf '%s\n' $PORTS | grep -qx '22'; then
   die "目标系统未监听 TCP 22（SSH 未就绪）；实际: ${PORTS:-none}"
