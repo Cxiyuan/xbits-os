@@ -1,17 +1,25 @@
 [Unit]
-Description=Xbits arks self-start service (preinstalled binary, first boot auto-run)
-# arks 由预装文件通道安装到 /opt/xbits/arks，本服务实现开机自启动（业务需要，业务优先）。
+Description=Xbits arks self-start service (preinstalled binary; runs when business config is provided)
+# arks 由预装文件通道安装到 /opt/xbits/arks（0755 root:root）。
+# arks 是 EasyTier 派生程序，运行时需要业务侧提供参数/子命令/配置；因此：
+#   - 业务方在目标系统放置 /etc/default/arks 并设置 ARKS_ARGS（例如指向 TOML 配置），
+#   - 该文件不存在时本单元被跳过（inactive，非 failed），不会误报服务失败；
+#   - 文件存在时开机自启，按 ARKS_ARGS 启动。
+ConditionPathExists=/etc/default/arks
 After=multi-user.target
+Wants=multi-user.target
 
 [Service]
 Type=simple
-Environment=ARKS_ARGS=
-ExecStart=/opt/xbits/arks
-# arks 是预装二进制；权限由预装文件通道统一设 0755 root:root。
-ExecLet=/bin/sh -c 'if [ -n "$ARKS_ARGS" ]; then exec /opt/xbits/arks "$ARKS_ARGS"; else exec /opt/xbits/arks; fi'
+EnvironmentFile=-/etc/default/arks
+# 经 sh 展开 ARKS_ARGS（systemd 不做 shell 展开）；参数由业务配置提供。
+ExecStart=/bin/sh -c 'exec /opt/xbits/arks ${ARKS_ARGS}'
 Restart=on-failure
-# 业务常驻，不随系统停止而隐藏；失败自动重试。
-NotifyAccess=yes
+RestartSec=5
+StandardOutput=journal+console
+StandardError=journal+console
+# 业务常驻；失败重试。
+TimeoutStartSec=300
 
 [Install]
 WantedBy=multi-user.target
