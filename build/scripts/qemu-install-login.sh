@@ -517,6 +517,14 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     echo "tar_count=$(find /var/lib/xbits/docker-bundle -maxdepth 1 -type f -name '*.tar' | wc -l)"
     ls -l /var/lib/xbits/docker-bundle || echo BUNDLE_MISSING
 
+    echo "=== arks ==="
+    if [ -x /opt/xbits/arks ]; then echo ARKS_EXECUTABLE_PRESENT; else echo ARKS_EXECUTABLE_MISSING; fi
+    stat -c 'arks_mode=%a arks_owner=%U:%G' /opt/xbits/arks 2>/dev/null || echo ARKS_STAT_FAILED
+    systemctl is-enabled xbits-arks.service || echo ARKS_SERVICE_NOT_ENABLED
+    systemctl is-active xbits-arks.service || true
+    systemctl show -p Result --value xbits-arks.service || echo ARKS_RESULT_MISSING
+    systemctl cat xbits-arks.service | grep -E '^ExecStart=' || echo ARKS_EXECSTART_MISSING
+
     echo "=== preinstall package ==="
     dpkg-query -W -f="\${Package} \${Version} \${Status}\n" xbits-preinstall-selftest 2>/dev/null || echo PREINSTALL_PKG_MISSING
     if [ -f /usr/share/xbits-preinstall-selftest/marker.txt ]; then
@@ -571,6 +579,7 @@ RESOLV_LINE=$(awk '/=== resolv ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | tr '\n
 DNS_LINE=$(awk '/=== dns resolve ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DNS_LINE=""
 ID_LINE=$(awk '/=== id ===/{f=1;next} /===/{f=0} f' "$EVIDENCE" | head -1) || ID_LINE=""
 DOCKER_LINES=$(awk '/=== docker ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || DOCKER_LINES=""
+ARKS_LINES=$(awk '/=== arks ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") || ARKS_LINES=""
 PREINSTALL_LINES=$(awk '/=== preinstall package ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
   || PREINSTALL_LINES=""
 PREINSTALL_DEPS_LINES=$(awk '/=== preinstall deps ===/{f=1;next} /===/{f=0} f' "$EVIDENCE") \
@@ -740,6 +749,27 @@ fi
 
 if [[ -n $FAILED_LIST ]]; then
   die "目标系统存在失败服务: $(printf '%s' "$FAILED_LIST" | tr '\n' ' ')"
+fi
+
+# arks 自启动：二进制必须在其真实安装路径 /opt/xbits/arks（可执行），服务必须已启用；
+# 未提供 /etc/default/arks 时服务应为 inactive（跳过），不得为 failed。
+if ! printf '%s\n' "$ARKS_LINES" | grep -qx 'ARKS_EXECUTABLE_PRESENT'; then
+  die "arks 未安装到可执行路径 /opt/xbits/arks: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$ARKS_LINES" | grep -q 'arks_mode=755'; then
+  die "arks 权限不是 755: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
+fi
+if ! printf '%s\n' "$ARKS_LINES" | grep -qx 'enabled'; then
+  die "xbits-arks.service 未启用: $(printf '%s' "$ARKS_LINES" | tr '\n' ' ')"
+fi
+if printf '%s\n' "$ARKS_LINES" | grep -qx 'failed'; then
+  die "xbits-arks.service 处于 failed（未提供配置时应为 inactive）"
+fi
+if printf '%s\n' "$ARKS_LINES" | grep -q 'ARKS_EXECSTART_MISSING'; then
+  die "无法读取 xbits-arks.service 的 ExecStart"
+fi
+if ! printf '%s\n' "$ARKS_LINES" | grep -q '/opt/xbits/arks'; then
+  die "xbits-arks.service ExecStart 未指向 /opt/xbits/arks"
 fi
 if ! printf '%s\n' $PORTS | grep -qx '22'; then
   die "目标系统未监听 TCP 22（SSH 未就绪）；实际: ${PORTS:-none}"

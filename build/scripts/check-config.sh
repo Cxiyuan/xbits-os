@@ -863,23 +863,24 @@ check_docker_channel() {
 check_arks_channel() {
   local unit="$CONFIG_DIR/xbits-arks.service"
   local build_iso="$SCRIPT_DIR/build-iso.sh"
-  local preinstall="$PROJECT_DIR/preinstall-files/arks"
-  local workflow="$REPO_DIR/.github/workflows/os-base-iso.yml"
-  local line count=0
+  local preinstall="$PROJECT_DIR/preinstall-files/opt/xbits/arks"
+  local target_path="/opt/xbits/arks"
 
-  # arks 预装文件必须存在且带可执行权限（业务自启动需要）
-  [[ -f $preinstall ]] || fail "缺少预装 arks 二进制: build/preinstall-files/arks"
-  if ! grep -qE '^100755' <(git ls-files -s $preinstall 2>/dev/null || stat -c '%a %F' $preinstall) 2>/dev/null; then
-    # 兼容无 git 索引的本地环境：以实际权限为准，必须带可执行位
-    if [[ "$(stat -c '%a' $preinstall)" != "755"* ]]; then
-      fail "arks 缺少可执行权限（需 755，业务自启动需要）: $preinstall"
-    fi
+  # arks 预装文件必须位于 opt/xbits/arks（按根镜像映射 → 目标 /opt/xbits/arks），
+  # 并且与 unit 的 ExecStart 路径一致；否则配置生效后会找不到二进制。
+  [[ -f $preinstall ]] || fail "缺少预装 arks 二进制: build/preinstall-files/opt/xbits/arks"
+  if [[ -e "$PROJECT_DIR/preinstall-files/arks" ]]; then
+    fail "arks 不得放在预装根（会安装到 /arks），必须放 opt/xbits/arks"
   fi
-  info "arks: 预装二进制 + 可执行权限就位"
+  # 索引/实际权限必须带可执行位（业务自启动需要）。
+  if [[ "$(stat -c '%a' "$preinstall")" != "755"* ]]; then
+    fail "arks 缺少可执行权限（需 755，业务自启动需要）: $preinstall"
+  fi
+  info "arks: 预装二进制位于 opt/xbits/arks 且可执行"
 
   [[ -f $unit ]] || fail "缺少 arks 自启动服务: build/config/xbits-arks.service"
-  for needle in 'ExecStart=/bin/sh -c' '/opt/xbits/arks' 'ConditionPathExists=/etc/default/arks' \
-    'WantedBy=multi-user.target'; do
+  for needle in 'ExecStart=/bin/sh -c' "$target_path" 'ConditionPathExists=/etc/default/arks' \
+    'EnvironmentFile=-/etc/default/arks' 'ARKS_ARGS' 'WantedBy=multi-user.target'; do
     if ! grep -qF "$needle" "$unit"; then
       fail "xbits-arks.service 缺少 '$needle'"
     fi
@@ -895,12 +896,7 @@ check_arks_channel() {
   if ! grep -q 'multi-user.target.wants/xbits-arks.service' "$build_iso"; then
     fail "build-iso.sh 未启用 arks 服务（multi-user.target.wants 链接缺失）"
   fi
-
-  if ! grep -qF 'xbits-arks.service' "$workflow" 2>/dev/null; then
-    # workflow 无需额外断言；服务由 build-iso 写入目标层，安装后服务可用
-    :
-  fi
-  info "arks: 自启动服务与写入目标层断言齐备"
+  info "arks: 自启动服务、路径一致性与目标层写入断言齐备"
 }
 
 check_scripts() {

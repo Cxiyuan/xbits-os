@@ -279,6 +279,15 @@ for artifact in \
     die "目标系统层缺少 Docker 首启导入/服务文件: /$artifact"
   fi
 done
+
+# arks 自启动服务必须随目标层交付并启用（二进制由预装文件通道安装到 /opt/xbits/arks）。
+for artifact in \
+  'etc/systemd/system/xbits-arks.service' \
+  'etc/systemd/system/multi-user.target.wants/xbits-arks.service'; do
+  if ! grep -qF "squashfs-root/$artifact" "$TMP_DIR/squashfs.list"; then
+    die "目标系统层缺少 arks 自启动服务文件: /$artifact"
+  fi
+done
 if ! grep -qE '(^|/)usr/bin/docker$' "$TMP_DIR/squashfs.list"; then
   die "目标系统层缺少 docker CLI（/usr/bin/docker）"
 fi
