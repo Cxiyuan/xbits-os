@@ -541,6 +541,15 @@ install -d -m 0755 "$ROOTFS/etc/systemd/system/multi-user.target.wants"
 ln -sfn /etc/systemd/system/xbits-docker-import.service \
   "$ROOTFS/etc/systemd/system/multi-user.target.wants/xbits-docker-import.service"
 
+# arks 自启动服务：预装文件通道已把 arks 复制到目标 /opt/xbits/arks（0755 root:root），
+# 本服务实现开机自启动（业务需要，业务优先）。服务只进目标层，安装器不执行。
+install -d -m 0755 "$ROOTFS/etc/systemd/system"
+install -m 0644 "$CONFIG_DIR/xbits-arks.service" \
+  "$ROOTFS/etc/systemd/system/xbits-arks.service"
+install -d -m 0755 "$ROOTFS/etc/systemd/system/multi-user.target.wants"
+ln -sfn /etc/systemd/system/xbits-arks.service \
+  "$ROOTFS/etc/systemd/system/multi-user.target.wants/xbits-arks.service"
+
 # Docker 镜像 bundle：ISO /docker_images/（compose + *.tar），仅复制不执行。
 DOCKER_IMAGES_SRC="$PROJECT_DIR/docker_images"
 DOCKER_IMAGES_ISO="$ISOROOT/docker_images"
