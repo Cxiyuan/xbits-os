@@ -878,11 +878,14 @@ check_arks_channel() {
   info "arks: 预装二进制 + 可执行权限就位"
 
   [[ -f $unit ]] || fail "缺少 arks 自启动服务: build/config/xbits-arks.service"
-  if ! grep -q 'ExecStart=/opt/xbits/arks' "$unit"; then
-    fail "xbits-arks.service 未指向 /opt/xbits/arks（arks 安装到该路径自启动）"
-  fi
-  if ! grep -q 'WantedBy=multi-user.target' "$unit"; then
-    fail "xbits-arks.service 未启用自启动（WantedBy 缺失）"
+  for needle in 'ExecStart=/bin/sh -c' '/opt/xbits/arks' 'ConditionPathExists=/etc/default/arks' \
+    'WantedBy=multi-user.target'; do
+    if ! grep -qF "$needle" "$unit"; then
+      fail "xbits-arks.service 缺少 '$needle'"
+    fi
+  done
+  if grep -q '^ExecLet=' "$unit"; then
+    fail "xbits-arks.service 含无效指令 ExecLet（应为 ExecStart）"
   fi
 
   # build-iso 必须写入 arks 服务到目标层并启用
