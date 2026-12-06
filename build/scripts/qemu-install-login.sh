@@ -521,7 +521,7 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     if [ -x /opt/xbits/arks ]; then echo ARKS_EXECUTABLE_PRESENT; else echo ARKS_EXECUTABLE_MISSING; fi
     stat -c 'arks_mode=%a arks_owner=%U:%G' /opt/xbits/arks 2>/dev/null || echo ARKS_STAT_FAILED
     systemctl is-enabled xbits-arks.service || echo ARKS_SERVICE_NOT_ENABLED
-    systemctl is-active xbits-arks.service || true
+    systemctl show -p ActiveState --value xbits-arks.service || echo ARKS_ACTIVESTATE_MISSING
     systemctl show -p Result --value xbits-arks.service || echo ARKS_RESULT_MISSING
     systemctl cat xbits-arks.service | grep -E '^ExecStart=' || echo ARKS_EXECSTART_MISSING
 
