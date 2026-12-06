@@ -74,11 +74,11 @@ check_profile() {
   arch=$(profile_get "$PROFILE_FILE" UBUNTU_ARCH) || return 0
   label=$(profile_get "$PROFILE_FILE" ISO_LABEL) || return 0
 
-  if [[ $release != "26.04" ]]; then
-    fail "profile: 目标版本必须为 26.04，当前 '$release'"
+  if [[ $release != "24.04" ]]; then
+    fail "profile: 目标版本必须为 24.04，当前 '$release'"
   fi
-  if [[ $codename != "resolute" ]]; then
-    fail "profile: 目标代号必须为 resolute，当前 '$codename'"
+  if [[ $codename != "noble" ]]; then
+    fail "profile: 目标代号必须为 noble，当前 '$codename'"
   fi
   if [[ $arch != "amd64" ]]; then
     fail "profile: 目标架构必须为 amd64，当前 '$arch'"
@@ -651,8 +651,8 @@ check_preinstall_and_selftest() {
       fail "ebpf-selftest.sh 缺少 '$needle'"
     fi
   done
-  if ! grep -qx 'bpftool' <(list_tokens "$CONFIG_DIR/base-packages.txt"); then
-    fail "base-packages 缺少 bpftool（eBPF/XDP 自测依赖）"
+  if ! grep -qx 'linux-tools-generic' <(list_tokens "$CONFIG_DIR/base-packages.txt"); then
+    fail "base-packages 缺少 linux-tools-generic（noble 的 bpftool 提供方）"
   fi
 
   for needle in 'dpkg -i' 'install_preinstall_debs' 'install_preinstall_files' \
@@ -779,8 +779,8 @@ check_docker_channel() {
       fail "docker-packages.txt 缺少钉死版本: $line"
     fi
   done
-  if ! grep -qE '~ubuntu\.26\.04~resolute' "$pkg_file"; then
-    fail "docker-packages.txt 版本未钉到 resolute（~ubuntu.26.04~resolute）"
+  if ! grep -qE '~ubuntu\.24\.04~noble' "$pkg_file"; then
+    fail "docker-packages.txt 版本未钉到 noble（~ubuntu.24.04~noble）"
   fi
 
   [[ -f $unit ]] || fail "缺少 xbits-docker-import.service"

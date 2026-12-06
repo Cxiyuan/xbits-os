@@ -12,7 +12,7 @@
 - 安装预装包后会对目标系统重新执行 `target-forbidden.txt` 检查（禁用包/路径）；
   若预装包引入禁用组件，安装失败。
 - 预装包体积**仅记录，不设硬上限**（`iso-size.txt` 记录下游/依赖/总计字节数）。
-- 构建期会解析依赖（Depends/Pre-Depends/Recommends），从官方 26.04 归档补齐缺失依赖并做
+- 构建期会解析依赖（Depends/Pre-Depends/Recommends），从官方 24.04 归档补齐缺失依赖并做
   离线模拟安装确认；补齐的依赖放入 ISO `/xbits/preinstall-deps/`，与下游 deb 一起离线安装。
 - 本目录允许并鼓励提交 deb（随仓库版本化）；CI 还会额外生成一个合成测试 deb
   （`xbits-preinstall-selftest`）验证通道，仅存在于 CI 工作区、不入库。

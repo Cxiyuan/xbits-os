@@ -36,7 +36,7 @@ iproute2                    # ip/tc：veth、netns、qdisc、mirred 必需；责
 iputils-ping                # 二层/三层连通性验证；责任人 dev-agent
 netbase                     # 协议与服务名表；责任人 dev-agent
 ethtool                     # 网卡驱动与特性查询（XDP 原生模式确认）；责任人 dev-agent
-bpftool                     # eBPF/XDP 自测与运行态工具（FP-14 能力验证）；责任人 dev-agent
+linux-tools-generic         # 匹配 6.8 内核的版本化工具（含 bpftool 实现）；责任人 dev-agent
 
 # --- 引导与安装前提（FP-08 路线 C：装完必须能独立启动、能登录） ---
 # 目标层必须自带这些包：安装器在 chroot 内直接调用，不再联网 apt。

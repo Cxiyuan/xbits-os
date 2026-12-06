@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 构建 Xbits OS Base 基础 ISO（Ubuntu 26.04 resolute / amd64 / UEFI only / casper live）。
+# 构建 Xbits OS Base 基础 ISO（Ubuntu 24.04 noble / amd64 / UEFI only / casper live）。
 #
 # 流程：debootstrap -> 安装保留清单 -> 移除禁止清单 -> 应用内核模块策略
 #       -> 屏蔽服务 -> 生成 initramfs -> 校验内核能力 -> squashfs -> GRUB EFI
@@ -321,7 +321,7 @@ log "Docker 安装完成（$(awk '{ print $1 "=" $2 }' "$OUT_DIR/docker-packages
 
 
 # 预装 deb 依赖闭包：在目标 rootfs 状态上解析 Depends/Pre-Depends/Recommends，
-# 从官方 26.04 归档下载缺失依赖，并用本地池做离线模拟安装确认。
+# 从官方 24.04 归档下载缺失依赖，并用本地池做离线模拟安装确认。
 # 依赖池只进入 ISO（/xbits/preinstall-deps），不写入目标 rootfs。
 log "解析预装 deb 依赖闭包（官方归档下载 + 离线模拟安装）"
 bash "$SCRIPT_DIR/resolve-preinstall-deps.sh" \
