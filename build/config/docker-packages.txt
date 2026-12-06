@@ -1,7 +1,7 @@
 # Docker 官方 apt 仓库的钉死版本（pkg=version，每行一个；构建期 apt-get install 精确版本）
-# 来源：https://download.docker.com/linux/ubuntu dists/resolute/stable（2026-12 查询）
+# 来源：https://download.docker.com/linux/ubuntu dists/noble/stable（2026-12 查询）
 # 版本更新需评审并在报告记录；仓库缺少该版本时构建显式失败（不做“最新版”兜底）。
-docker-ce=5:29.10.1-1~ubuntu.26.04~resolute
-docker-ce-cli=5:29.10.1-1~ubuntu.26.04~resolute
-containerd.io=2.2.3-1~ubuntu.26.04~resolute
-docker-compose-plugin=5.1.0-1~ubuntu.26.04~resolute
+docker-ce=5:29.10.1-1~ubuntu.24.04~noble
+docker-ce-cli=5:29.10.1-1~ubuntu.24.04~noble
+containerd.io=2.4.2-4~ubuntu.24.04~noble
+docker-compose-plugin=5.8.1-1~ubuntu.24.04~noble

@@ -11,7 +11,7 @@
    若导致符号缺失/降级，构建必须失败。
 2. TSV 的期望值语义：`y` 内建、`m` 模块、`y-or-m` 两者皆可。`m` 项同时校验模块文件存在于
    `/lib/modules/<ver>/`。
-3. 取值依据为 Ubuntu 26.04 (resolute) 官方 `linux-image-generic` 对应源码包的
+3. 取值依据为 Ubuntu 24.04 (noble) 官方 `linux-image-generic`（6.8 GA 系列）对应源码包的
    `debian.master/config/annotations`，与官方 generic 内核一致。本清单不固化具体内核版本号
    （上游点发布会推进版本）：实际安装版本以 CI artifact 中的 `build-report.txt`（`kernel_version`）
    与 `package-manifest.txt`（`linux-image-<ver>`）为准，保证可追溯。改用自编内核时必须重新生成
@@ -66,5 +66,5 @@
 ## 5. 变更流程
 
 - 新增/删除符号或调整期望值：修改 `kernel-capabilities.tsv` 并同步本节；PR 需说明依据（内核配置来源）。
-- 上游内核升级（26.04 点发布）后若符号变化，CI 会失败；按上述依据复核后更新清单，不得直接放宽期望值。
+- 上游内核升级（24.04 点发布）后若符号变化，CI 会失败；按上述依据复核后更新清单，不得直接放宽期望值。
 - 禁止将某项从 `y` 放宽为 `y-or-m` 或删除条目来让构建变绿；必须给出该能力被替代方案的证据。

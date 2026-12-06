@@ -91,7 +91,7 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 上游 26.04 归档可用性检查
+      - name: 上游 24.04 归档可用性检查
         run: bash build/scripts/check-upstream-release.sh
 
       - name: 生成合成预装 deb（验证预装通道）
@@ -144,7 +144,7 @@ jobs:
             gnupg
 
       - name: 安装目标发行版 debootstrap 与密钥环
-        # 宿主 runner 的 debootstrap 不包含 resolute 套件脚本；使用目标发行版自带的
+        # 宿主 runner 的 debootstrap 不包含 noble 套件脚本；使用目标发行版自带的
         # debootstrap 与 ubuntu-keyring，避免臆造脚本或跳过 GPG 校验。
         run: |
           set -euo pipefail

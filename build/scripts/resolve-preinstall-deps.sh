@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 解析预装 deb 的依赖闭包（Depends/Pre-Depends/Recommends），从官方 26.04 归档
+# 解析预装 deb 的依赖闭包（Depends/Pre-Depends/Recommends），从官方 24.04 归档
 # 下载缺失依赖，并用目标 rootfs 状态 + 本地池做离线模拟安装确认。
 #
 # 用法：resolve-preinstall-deps.sh --root DIR --preinstall-dir DIR --out-dir DIR \
@@ -116,7 +116,7 @@ for deb in "${DOWNSTREAM[@]}"; do
 done
 
 chroot "$ROOT_DIR" apt-get update >> "$DOWNLOAD_LOG" 2>&1 \
-  || die "目标 rootfs apt-get update 失败（无法访问 26.04 官方归档）"
+  || die "目标 rootfs apt-get update 失败（无法访问 24.04 官方归档）"
 
 # 先取下载 URI（用于记录来源），再实际下载到隔离缓存。
 chroot "$ROOT_DIR" apt-get -y -d --install-recommends --print-uris \
