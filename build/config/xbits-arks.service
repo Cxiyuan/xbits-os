@@ -1,0 +1,17 @@
+[Unit]
+Description=Xbits arks self-start service (preinstalled binary, first boot auto-run)
+# arks 由预装文件通道安装到 /opt/xbits/arks，本服务实现开机自启动（业务需要，业务优先）。
+After=multi-user.target
+
+[Service]
+Type=simple
+Environment=ARKS_ARGS=
+ExecStart=/opt/xbits/arks
+# arks 是预装二进制；权限由预装文件通道统一设 0755 root:root。
+ExecLet=/bin/sh -c 'if [ -n "$ARKS_ARGS" ]; then exec /opt/xbits/arks "$ARKS_ARGS"; else exec /opt/xbits/arks; fi'
+Restart=on-failure
+# 业务常驻，不随系统停止而隐藏；失败自动重试。
+NotifyAccess=yes
+
+[Install]
+WantedBy=multi-user.target
