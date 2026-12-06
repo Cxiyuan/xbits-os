@@ -514,16 +514,16 @@ sshpass -p "$ROOT_PW" ssh -p "$SSH_PORT" \
     systemctl show -p Result --value xbits-docker-import.service || echo IMPORT_RESULT_MISSING
     if [ -f /var/lib/xbits/docker-bundle/docker-compose.yaml ]; then echo COMPOSE_PRESENT; else echo COMPOSE_MISSING; fi
     if [ -f /var/lib/xbits/docker-import.done ]; then echo IMPORT_MARKER_PRESENT; else echo IMPORT_MARKER_MISSING; fi
-    echo "tar_count=$(find /var/lib/xbits/docker-bundle -maxdepth 1 -type f -name '*.tar' | wc -l)"
+    echo "tar_count=$(ls -1 /var/lib/xbits/docker-bundle/*.tar 2>/dev/null | wc -l)"
     ls -l /var/lib/xbits/docker-bundle || echo BUNDLE_MISSING
 
     echo "=== arks ==="
     if [ -x /opt/xbits/arks ]; then echo ARKS_EXECUTABLE_PRESENT; else echo ARKS_EXECUTABLE_MISSING; fi
-    stat -c 'arks_mode=%a arks_owner=%U:%G' /opt/xbits/arks 2>/dev/null || echo ARKS_STAT_FAILED
+    stat -c "arks_mode=%a arks_owner=%U:%G" /opt/xbits/arks 2>/dev/null || echo ARKS_STAT_FAILED
     systemctl is-enabled xbits-arks.service || echo ARKS_SERVICE_NOT_ENABLED
     systemctl show -p ActiveState --value xbits-arks.service || echo ARKS_ACTIVESTATE_MISSING
     systemctl show -p Result --value xbits-arks.service || echo ARKS_RESULT_MISSING
-    systemctl cat xbits-arks.service | grep -E '^ExecStart=' || echo ARKS_EXECSTART_MISSING
+    systemctl cat xbits-arks.service | grep -E "^ExecStart=" || echo ARKS_EXECSTART_MISSING
 
     echo "=== preinstall package ==="
     dpkg-query -W -f="\${Package} \${Version} \${Status}\n" xbits-preinstall-selftest 2>/dev/null || echo PREINSTALL_PKG_MISSING
